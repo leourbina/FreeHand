@@ -2599,7 +2599,7 @@ class Interactive:
     def mcp(self, arg: str = "") -> None:
         """The person's MCP servers; one of them, asked for its tools. Looking only: the model reaches a server from
         bash, and servers are added and removed with `freehand mcp`."""
-        from freehand import mcp
+        from freehand import mcp, mcp_oauth
         known = mcp.servers(session.load_settings())
         if not known:
             self.say("No MCP servers. Add one from a shell: `freehand mcp add NAME -- COMMAND [ARGS...]` or "
@@ -2610,7 +2610,10 @@ class Interactive:
             self.say(f"No MCP server is called {arg!r}; there are: {', '.join(names)}.", "err")
             return
         if not arg:
-            pick = self.select("MCP servers", [(n, mcp.describe(known[n])) for n in names],
+            choices = [(n, mcp.describe(known[n]) + (
+                " (signed in)" if known[n].get("url") and mcp_oauth.has_token(str(known[n]["url"])) else ""
+            )) for n in names]
+            pick = self.select("MCP servers", choices,
                                subtitle="Enter asks a server for its tools. The model reaches them from bash "
                                         "(freehand mcp tools, freehand mcp call).")
             if pick is None:

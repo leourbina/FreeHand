@@ -734,10 +734,10 @@ def cmd_skills(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
-    """The person's MCP servers: list, add, remove; and what the model runs from bash: tools, call."""
+    """The person's MCP servers: list, add, remove, login, logout; and what the model runs from bash: tools, call."""
     import re
 
-    from freehand import mcp, session
+    from freehand import mcp, mcp_oauth, session
     settings = session.read_settings()
     raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
     known = mcp.servers(settings)
@@ -745,6 +745,8 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     if action == "list":
         for name, spec in known.items():
             tag = " (persistent)" if spec.get("persistent") else ""
+            if spec.get("url") and mcp_oauth.has_token(str(spec["url"])):
+                tag += " (signed in)"
             print(f"{name}  {mcp.describe(spec)}{tag}")
         if not known:
             print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
@@ -785,6 +787,24 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     if action == "_daemon":
         return mcp.serve_daemon(args.server, spec)
+    if action in ("login", "logout"):
+        if not spec.get("url"):
+            print(f"{args.server} is a local command server, not an HTTP server.", file=sys.stderr)
+            return 2
+        if action == "logout":
+            removed = mcp_oauth.logout(str(spec["url"]))
+            print(f"Signed out of {args.server}." if removed else f"Not signed in to {args.server}.")
+            return 0
+        try:
+            mcp_oauth.login(
+                str(spec["url"]), spec=spec, port=args.port, scope=args.scope,
+                open_browser=(lambda _: None) if args.no_open else None,
+            )
+        except mcp_oauth.OAuthError as exc:
+            print(f"{args.server}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Signed in to {args.server}.")
+        return 0
     try:
         if action == "call":
             text = sys.stdin.read() if args.arguments == "-" else args.arguments
@@ -1136,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
-    p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
+    p = sub.add_parser("mcp", help="MCP servers: list, add, remove, login, logout; `tools` and `call` reach one")
     p.set_defaults(func=cmd_mcp)
     m = p.add_subparsers(dest="action")
     m.add_parser("list", help="the servers in config.json")
@@ -1151,6 +1171,13 @@ def main(argv: list[str] | None = None) -> int:
                    help="keep a stdio server running in the background across calls (idle timeout 5 min)")
     a.add_argument("argv", nargs="*", metavar="COMMAND", help="after `--`: the command that starts the server")
     m.add_parser("remove", help="remove a server").add_argument("server", metavar="NAME")
+    li = m.add_parser("login", help="sign in to an HTTP MCP server with OAuth 2.1")
+    li.add_argument("server", metavar="NAME")
+    li.add_argument("--port", type=int, default=0, help="loopback callback port on 127.0.0.1 (default: any free one)")
+    li.add_argument("--scope", help="override OAuth scope(s)")
+    li.add_argument("--no-open", action="store_true", help="print the sign-in URL instead of opening a browser")
+    m.add_parser("logout", help="remove stored OAuth tokens for an HTTP MCP server").add_argument("server",
+                                                                                                 metavar="NAME")
     d_mcp = m.add_parser("_daemon", help=argparse.SUPPRESS)
     d_mcp.add_argument("server", metavar="NAME")
     t = m.add_parser("tools", help="a server's tools; with a tool's name, its description and input schema")

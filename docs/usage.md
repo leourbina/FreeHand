@@ -157,6 +157,7 @@ Freehand gives the model one tool, bash, and MCP does not change that: a server 
 ```bash
 freehand mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes   # a server started as a process
 freehand mcp add docs --url https://example.com/mcp --header 'Authorization=Bearer ${DOCS_TOKEN}'   # one over HTTP
+freehand mcp login docs           # sign in to an OAuth 2.1 HTTP server (`freehand mcp logout docs` signs out)
 freehand mcp                      # list them; `freehand mcp remove NAME` removes one
 freehand mcp tools files          # a server's tools, one line each
 freehand mcp tools files read_file   # one tool with its description and input schema
@@ -164,7 +165,10 @@ freehand mcp call files read_file '{"path": "todo.md"}'
 ```
 
 Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
-read from the environment at each call, so a token does not have to be in the file.
+read from the environment at each call, so a token does not have to be in the file. For HTTP servers that use
+OAuth 2.1, `freehand mcp login NAME` discovers the server's OAuth endpoints, runs a browser sign-in with PKCE, and
+stores tokens in `~/.freehand/auth.json` (mode `0600`); requests attach and refresh the Bearer token automatically
+unless an explicit `Authorization` header is configured.
 
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the
