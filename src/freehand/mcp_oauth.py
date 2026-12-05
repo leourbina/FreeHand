@@ -309,6 +309,7 @@ class _LoopbackCallback:
         self.state = state
         self.result: dict[str, str] = {}
         self.state_mismatches = 0
+        self._lock = threading.Lock()
         self.done = threading.Event()
         cb = self
 
@@ -331,22 +332,31 @@ class _LoopbackCallback:
                 if parsed.path != CALLBACK_PATH:
                     self._page(404, "Not found.")
                     return
-                q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
-                if not secrets.compare_digest(q.get("state") or "", cb.state):
-                    cb.state_mismatches += 1
-                    self._page(400, "State mismatch: this callback does not match the pending sign-in.")
-                    return
-                if q.get("error"):
-                    self._page(400, "Sign-in was not completed. You can close this window.")
-                elif not q.get("code"):
-                    self._page(400, "The callback did not contain an authorization code.")
-                    q = {"error": "missing_code"}
-                else:
-                    self._page(200, "Signed in to MCP server. You can close this window and return to the terminal.")
-                cb.result = q
-                cb.done.set()
+                with cb._lock:
+                    if cb.done.is_set():
+                        self._page(200, "Sign-in already completed. You can close this window.")
+                        return
+                    q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                    if not secrets.compare_digest(q.get("state") or "", cb.state):
+                        cb.state_mismatches += 1
+                        self._page(400, "State mismatch: this callback does not match the pending sign-in.")
+                        return
+                    if q.get("error"):
+                        status, msg = 400, "Sign-in was not completed. You can close this window."
+                    elif not q.get("code"):
+                        status, msg = 400, "The callback did not contain an authorization code."
+                        q = {"error": "missing_code"}
+                    else:
+                        status = 200
+                        msg = "Signed in to MCP server. You can close this window and return to the terminal."
+                    cb.result = q
+                    cb.done.set()
+                self._page(status, msg)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        except OSError as exc:
+            raise OAuthError(f"could not listen on 127.0.0.1:{port} ({exc.strerror or exc})") from None
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -383,7 +393,9 @@ def _static_client(spec: dict[str, Any] | None) -> tuple[str | None, str | None,
 def _token_auth_headers_and_fields(client_id: str, client_secret: str | None,
                                    auth_method: str | None) -> tuple[dict[str, str], dict[str, str]]:
     if client_secret and auth_method == "client_secret_basic":
-        raw = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+        enc_id = urllib.parse.quote(client_id, safe="")
+        enc_sec = urllib.parse.quote(client_secret, safe="")
+        raw = base64.b64encode(f"{enc_id}:{enc_sec}".encode("utf-8")).decode("ascii")
         return {"Authorization": f"Basic {raw}"}, {}
     fields = {"client_id": client_id}
     if client_secret:
@@ -606,7 +618,7 @@ def refresh_access_token(server_url: str, *, spec: dict[str, Any] | None = None,
             token = _post_form(str(token_ep), form, headers=headers, timeout=timeout)
         except urllib.error.HTTPError as exc:
             code = auth.error_code(exc.read().decode("utf-8", "replace"))
-            if code in TERMINAL_REFRESH_ERRORS or exc.code in (400, 401):
+            if code in TERMINAL_REFRESH_ERRORS or (exc.code in (400, 401) and code is None):
                 for k in ("access_token", "refresh_token", "expires_at"):
                     rec.pop(k, None)
                 st.save(data)

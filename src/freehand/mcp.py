@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -138,6 +139,30 @@ class Stdio:
             self.proc.kill()
 
 
+def _origin_key(url: str) -> tuple[str, str, int | None]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    return scheme, host, port
+
+
+class _McpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate redirect targets and strip Authorization across origins."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        mcp_oauth.validate_url(newurl, "redirect URL")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and _origin_key(req.full_url) != _origin_key(newurl):
+            for mapping in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in mapping if k.lower() == "authorization"]:
+                    del mapping[key]
+        return new_req
+
+
+_HTTP_OPENER = urllib.request.build_opener(_McpRedirectHandler)
+
+
 class Http:
     """A server at a URL: each message is a POST; its answer is one JSON message, or an event stream of them."""
 
@@ -168,7 +193,7 @@ class Http:
 
     def _post(self, message: dict[str, Any], headers: dict[str, str]) -> None:
         req = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with _HTTP_OPENER.open(req, timeout=self.timeout) as resp:
             self.session = resp.headers.get("Mcp-Session-Id") or self.session
             kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
             if kind == "text/event-stream":
@@ -194,20 +219,23 @@ class Http:
     def send(self, message: dict[str, Any]) -> None:
         explicit_auth = self._has_explicit_auth()
         used_token: str | None = None
+        oauth_timeout = min(self.timeout, mcp_oauth.DEFAULT_TIMEOUT_S)
         if not explicit_auth:
             try:
-                used_token = mcp_oauth.get_access_token(self.url, spec=self.spec, timeout=self.timeout)
+                used_token = mcp_oauth.get_access_token(self.url, spec=self.spec, timeout=oauth_timeout)
             except mcp_oauth.OAuthError as exc:
                 raise McpError(str(exc)) from None
         headers = self._build_headers(bearer=used_token)
         try:
             self._post(message, headers)
+        except mcp_oauth.OAuthError as exc:
+            raise McpError(str(exc)) from None
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and not explicit_auth:
                 refreshed: str | None = None
                 try:
                     refreshed = mcp_oauth.refresh_access_token(
-                        self.url, spec=self.spec, failed_token=used_token, timeout=self.timeout
+                        self.url, spec=self.spec, failed_token=used_token, timeout=oauth_timeout
                     )
                 except mcp_oauth.OAuthError:
                     refreshed = None
@@ -215,6 +243,8 @@ class Http:
                     try:
                         self._post(message, self._build_headers(bearer=refreshed))
                         return
+                    except mcp_oauth.OAuthError as retry_exc:
+                        raise McpError(str(retry_exc)) from None
                     except urllib.error.HTTPError as retry_exc:
                         exc = retry_exc
                     except (urllib.error.URLError, TimeoutError, OSError) as retry_exc:

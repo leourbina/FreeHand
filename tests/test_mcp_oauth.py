@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import stat
 import threading
 import time
@@ -16,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from freehand import cli, mcp_oauth, session
+from freehand import cli, mcp, mcp_oauth, session
 from freehand.runtime import auth
 
 
@@ -424,3 +425,88 @@ def test_parse_www_authenticate_variants():
         ['Basic realm="other"', 'Bearer resource_metadata="https://b.example/prm"']
     ) == {"resource_metadata": "https://b.example/prm"}
     assert mcp_oauth.parse_www_authenticate(None) == {}
+
+
+def test_http_redirect_strips_authorization_cross_origin_and_blocks_non_https():
+    target_seen: list[str | None] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            target_seen.append(self.headers.get("Authorization"))
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    target_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+    redirect_to = [f"http://127.0.0.1:{target_srv.server_address[1]}/mcp"]
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", redirect_to[0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    try:
+        origin_url = f"http://127.0.0.1:{redir_srv.server_address[1]}/mcp"
+        transport = mcp.Http({"url": origin_url, "headers": {"Authorization": "Bearer secret-tok"}}, name="docs")
+        transport.send({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        assert target_seen == [None]
+
+        redirect_to[0] = "http://evil.example.com/mcp"
+        with pytest.raises(mcp.McpError, match="non-HTTPS"):
+            transport.send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+
+def test_busy_callback_port_raises_oauth_error_and_cli_exits_cleanly(capsys):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        busy_port = busy.getsockname()[1]
+
+        with pytest.raises(mcp_oauth.OAuthError, match=f"127.0.0.1:{busy_port}"):
+            mcp_oauth._LoopbackCallback("state-1", port=busy_port)
+
+        with MockOAuthMcpServer() as srv:
+            assert cli.main(["mcp", "add", "docs", "--url", srv.mcp_url]) == 0
+            capsys.readouterr()
+            assert cli.main(["mcp", "login", "docs", "--port", str(busy_port), "--no-open"]) == 1
+            assert f"127.0.0.1:{busy_port}" in capsys.readouterr().err
+
+
+def test_callback_ignores_duplicate_requests_after_first_completion():
+    cb = mcp_oauth._LoopbackCallback("state-ok", port=0)
+    try:
+        with urllib.request.urlopen(f"{cb.redirect_uri}?code=first-code&state=state-ok", timeout=5) as r1:
+            assert r1.status == 200
+        with urllib.request.urlopen(f"{cb.redirect_uri}?code=second-code&state=state-ok", timeout=5) as r2:
+            assert r2.status == 200
+        with urllib.request.urlopen(f"{cb.redirect_uri}?error=access_denied&state=state-ok", timeout=5) as r3:
+            assert r3.status == 200
+        assert cb.result == {"code": "first-code", "state": "state-ok"}
+    finally:
+        cb.close()
+
+
+def test_basic_auth_percent_encodes_client_credentials():
+    headers, fields = mcp_oauth._token_auth_headers_and_fields("id:a/b", "sec+c=d", "client_secret_basic")
+    assert fields == {}
+    decoded = base64.b64decode(headers["Authorization"].split(" ", 1)[1]).decode("ascii")
+    assert decoded == "id%3Aa%2Fb:sec%2Bc%3Dd"
