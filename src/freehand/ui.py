@@ -1241,9 +1241,11 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self._started = False
         self._closed = False
         self._inbox_watcher: inbox.InboxWatcher | None = None
         self.setup_due = False
+        self.first: str | None = None
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1268,8 +1270,15 @@ class Interactive:
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
-        if not self._closed and self.agent.cfg.get("session_inbox", True) is not False and session.inbox_enabled():
-            self._inbox_watcher = inbox.InboxWatcher(session_dir, self._on_inbox, is_idle=self._inbox_idle)
+        if self._started and not self._closed:
+            self.start_inbox_watcher()
+
+    def start_inbox_watcher(self) -> None:
+        self.stop_inbox_watcher()
+        if not self._closed and session.inbox_enabled(session_cfg=self.agent.cfg):
+            self._inbox_watcher = inbox.InboxWatcher(
+                self.dir, self._on_inbox, is_idle=self._inbox_idle, manual_ack=True
+            )
             self._inbox_watcher.start()
 
     def stop_inbox_watcher(self) -> None:
@@ -1284,21 +1293,26 @@ class Interactive:
 
     def _inbox_idle(self) -> bool:
         return (not self.busy and not self._closed and self.asking is None and not self.setup_due
-                and session.credentials_problem(self.agent.cfg) is None)
+                and self.first is None and session.credentials_problem(self.agent.cfg) is None)
 
-    def _on_inbox(self, messages: list[dict[str, Any]]) -> None:
+    def _on_inbox(self, messages: list[dict[str, Any]], confirm: Any) -> bool:
         text = "\n\n".join(inbox.format_message(m) for m in messages)
         if not text:
-            return
+            return False
         with self.queue_lock:
             if self._closed:
-                return
+                return False
             if self.busy:
                 self.agent.queue_message(text)
-                return
+                confirm()
+                return True
+            if session.credentials_problem(self.agent.cfg) is not None:
+                return False
             self.renderer.user(text)
+            confirm()
             self.start_turn(text)
         self.refresh()
+        return True
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered" and data.get("source") != "inbox":
@@ -1617,6 +1631,8 @@ class Interactive:
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
+        self._started = True
+        self.start_inbox_watcher()
         try:
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
@@ -1693,11 +1709,11 @@ class Interactive:
                         break
                 except KeyboardInterrupt:
                     continue
+            self.close()
             if self.busy:
                 self.interrupt()
                 if self.worker:
                     self.worker.join(30)
-            self.close()
             self.wait_stage(cut=True)
             self.release()
         if self.log is None:
@@ -1777,10 +1793,10 @@ class Interactive:
                 self.sent_as[text] = model_text
                 self.agent.queue_message(model_text)
                 return None
-        self.renderer.user(stripped, labels)
-        for note in problems:
-            self.renderer.info(Text(note, style="warn"))
-        self.start_turn(model_text, images)
+            self.renderer.user(stripped, labels)
+            for note in problems:
+                self.renderer.info(Text(note, style="warn"))
+            self.start_turn(model_text, images)
         return None
 
     def shell(self, text: str) -> None:

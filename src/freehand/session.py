@@ -455,10 +455,14 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 _PROC_START_CACHE: tuple[int, str | None] | None = None
 
 
-def inbox_enabled(settings: dict[str, Any] | None = None) -> bool:
-    """Whether per-session file inbox watching and draining are enabled (default true)."""
+def inbox_enabled(settings: dict[str, Any] | None = None, *, session_cfg: dict[str, Any] | None = None) -> bool:
+    """Whether per-session file inbox watching and draining are enabled (disabled if either global or session config is false)."""
     data = load_settings() if settings is None else settings
-    return data.get("session_inbox", True) is not False
+    if data.get("session_inbox", True) is False:
+        return False
+    if session_cfg is not None and session_cfg.get("session_inbox", True) is False:
+        return False
+    return True
 
 
 def _parse_proc_stat_start(raw: str) -> str | None:

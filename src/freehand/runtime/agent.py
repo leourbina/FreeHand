@@ -67,8 +67,10 @@ except ImportError:                    # run as a script (container mode): its o
     import calltrace as _trace  # noqa: E402
 try:
     from freehand import inbox as _inbox
+    from freehand import session as _session
 except ImportError:
     _inbox = None  # type: ignore[assignment]
+    _session = None  # type: ignore[assignment]
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -1679,6 +1681,13 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def _inbox_enabled(self) -> bool:
+        if _inbox is None or self.cfg.get("session_inbox", True) is False:
+            return False
+        if _session is not None and not _session.inbox_enabled(session_cfg=self.cfg):
+            return False
+        return True
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
@@ -1701,13 +1710,22 @@ class Agent:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
-            if _inbox is not None and self.cfg.get("session_inbox", True) is not False:
-                for msg in _inbox.drain(self.h):
-                    text = _inbox.format_message(msg)
-                    self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
-                    self.journal("user", text=text, queued=True, images=0, inbox_id=msg["id"],
-                                 **({"from": msg["from"]} if msg.get("from") else {}))
-                    self.observe("delivered", text=text, images=[], source="inbox", inbox_id=msg["id"])
+            if self._inbox_enabled():
+                try:
+                    msgs, cursor = _inbox.read_pending(self.h)
+                except OSError:
+                    msgs, cursor = [], None
+                if msgs:
+                    for msg in msgs:
+                        text = _inbox.format_message(msg)
+                        self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
+                        self.journal("user", text=text, queued=True, images=0, inbox_id=msg["id"],
+                                     **({"from": msg["from"]} if msg.get("from") else {}))
+                        self.observe("delivered", text=text, images=[], source="inbox", inbox_id=msg["id"])
+                    try:
+                        _inbox.ack(self.h, [m["id"] for m in msgs], cursor=cursor)
+                    except OSError:
+                        pass
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()

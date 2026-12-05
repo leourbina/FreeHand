@@ -243,8 +243,10 @@ class Controller:
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
                                 and marker.get("outcome") in ("replied", "done") else None)
         threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
-        if self.agent.cfg.get("session_inbox", True) is not False and session.inbox_enabled():
-            self._inbox_watcher = inbox.InboxWatcher(self.dir, self._on_inbox, is_idle=self._inbox_idle)
+        if session.inbox_enabled(session_cfg=self.agent.cfg):
+            self._inbox_watcher = inbox.InboxWatcher(
+                self.dir, self._on_inbox, is_idle=self._inbox_idle, manual_ack=True
+            )
             self._inbox_watcher.start()
 
     @property
@@ -270,14 +272,17 @@ class Controller:
         return (not self.busy and not self.closed and not self.elsewhere
                 and not self.locked_elsewhere() and session.credentials_problem(self.agent.cfg) is None)
 
-    def _on_inbox(self, messages: list[dict[str, Any]]) -> None:
+    def _on_inbox(self, messages: list[dict[str, Any]], confirm: Callable[[], None]) -> bool:
         text = "\n\n".join(inbox.format_message(m) for m in messages)
         if not text:
-            return
+            return False
+        if self.closed:
+            return False
         try:
-            self.send(text)
+            self.send(text, on_accepted=confirm)
         except ControlError:
-            pass
+            return False
+        return True
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
@@ -546,7 +551,8 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
+             on_accepted: Callable[[], None] | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -566,6 +572,8 @@ class Controller:
                     self.deferred.append((text, list(images or [])))
                 else:
                     self.agent.queue_message(text, [p for p in parts if p])
+                if on_accepted is not None:
+                    on_accepted()
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
             if self.locked_elsewhere():
@@ -580,6 +588,8 @@ class Controller:
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
+            if on_accepted is not None:
+                on_accepted()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
