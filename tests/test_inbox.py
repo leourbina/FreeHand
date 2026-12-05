@@ -14,7 +14,7 @@ from freehand import control, inbox, session, ui
 
 
 def _write_raw(path: Path, payload: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
     try:
         os.write(fd, payload)
     finally:
@@ -36,7 +36,7 @@ def _make_interactive_session(tmp_path: Path, monkeypatch, srv_url: str, *, inbo
     return d, work
 
 
-# ---- parsing, limits, and deduplication --------------------------------------------------------------------------- #
+# ---- parsing, limits, sanitization, and deduplication ------------------------------------------------------------- #
 def test_malformed_and_oversized_lines_are_skipped(tmp_path):
     d = tmp_path / "sess"
     d.mkdir()
@@ -63,7 +63,44 @@ def test_malformed_and_oversized_lines_are_skipped(tmp_path):
     assert msgs[0] == {"id": "ok-1", "text": "hello", "from": "ci", "at": "2026-12-05T16:00:00Z"}
     assert msgs[1] == {"id": "ok-2", "text": "world"}
     assert inbox.read_acks(d) == {"ok-1", "ok-2"}
-    assert not inbox.inbox_path(d).exists()
+    assert not inbox.has_pending_file(d)
+
+
+def test_ansi_and_control_characters_are_stripped(tmp_path):
+    d = tmp_path / "sess"
+    d.mkdir()
+    inbox.append(
+        d,
+        "\x1b[31mred\x1b[0m\x07 line1\r\n\tline2\x00\x1b]0;title\x07",
+        msg_id="ansi-1",
+        sender="\x1b[1mci\nspoof\x07\x1b[0m",
+    )
+    # Message that becomes empty after stripping ANSI/control chars is skipped.
+    inbox.append(d, "\x1b[31m\x07\x00\x1b[0m", msg_id="ansi-empty")
+
+    msgs = inbox.drain(d)
+    assert len(msgs) == 1
+    assert msgs[0]["id"] == "ansi-1"
+    assert msgs[0]["from"] == "cispoof"
+    assert msgs[0]["text"] == "red line1\n\tline2"
+    assert inbox.format_message(msgs[0]) == "[inbox from cispoof] red line1\n\tline2"
+
+
+def test_partial_line_waits_for_newline(tmp_path):
+    d = tmp_path / "sess"
+    d.mkdir()
+    p = inbox.inbox_path(d)
+    full = (json.dumps({"id": "part-1", "text": "complete me"}) + "\n").encode("utf-8")
+    _write_raw(p, full[:15])
+    assert inbox.drain(d) == []
+    assert inbox.read_acks(d) == set()
+
+    _write_raw(p, full[15:])
+    msgs = inbox.drain(d)
+    assert [m["id"] for m in msgs] == ["part-1"]
+    assert msgs[0]["text"] == "complete me"
+    assert inbox.read_acks(d) == {"part-1"}
+    assert not inbox.has_pending_file(d)
 
 
 def test_duplicate_ids_are_suppressed_and_do_not_wake_watcher(tmp_path):
@@ -77,31 +114,38 @@ def test_duplicate_ids_are_suppressed_and_do_not_wake_watcher(tmp_path):
     assert [(m["id"], m["text"]) for m in first] == [("dup-1", "first copy"), ("msg-2", "distinct")]
     assert inbox.read_acks(d) == {"dup-1", "msg-2"}
 
-    # Retry of an already-acked ID must be ignored and not trigger a wakeup callback.
+    # Retry of an already-acked ID must be ignored and advance offset so watcher does not spin.
     called = []
     watcher = inbox.InboxWatcher(d, called.append, poll_interval=60.0)
     inbox.append(d, "retried", msg_id="dup-1")
     assert watcher.check_once() is False
     assert called == []
-    assert not inbox.inbox_path(d).exists()
+    assert not inbox.has_pending_file(d)
 
 
-def test_concurrent_appends_and_drains_lose_nothing(tmp_path):
+def test_concurrent_lockfree_o_append_writers_lose_nothing(tmp_path):
+    """Real lock-free O_APPEND writers (never acquiring .inbox.lock) racing with drain() never lose lines."""
     d = tmp_path / "sess"
     d.mkdir()
+    p = inbox.inbox_path(d)
+    # Seed file so we can verify the inode is never unlinked/replaced.
+    _write_raw(p, b"")
+    orig_ino = p.stat().st_ino
+
     n_writers = 4
-    per_writer = 40
+    per_writer = 50
     total = n_writers * per_writer
     start_barrier = threading.Barrier(n_writers + 1)
     done_writing = threading.Event()
     drained: list[str] = []
     errors: list[BaseException] = []
 
-    def writer(wid: int) -> None:
+    def raw_writer(wid: int) -> None:
         try:
             start_barrier.wait()
             for i in range(per_writer):
-                inbox.append(d, f"msg {wid}-{i}", msg_id=f"w{wid}-{i}")
+                line = (json.dumps({"id": f"w{wid}-{i}", "text": f"msg {wid}-{i}"}) + "\n").encode("utf-8")
+                _write_raw(p, line)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -114,7 +158,7 @@ def test_concurrent_appends_and_drains_lose_nothing(tmp_path):
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
-    writers = [threading.Thread(target=writer, args=(w,)) for w in range(n_writers)]
+    writers = [threading.Thread(target=raw_writer, args=(w,)) for w in range(n_writers)]
     reader = threading.Thread(target=drainer)
     for t in writers:
         t.start()
@@ -124,11 +168,11 @@ def test_concurrent_appends_and_drains_lose_nothing(tmp_path):
     done_writing.set()
     reader.join(10)
 
-    # Final drain in case anything landed right at the end.
     for m in inbox.drain(d):
         drained.append(m["id"])
 
     assert not errors
+    assert p.stat().st_ino == orig_ino
     assert len(drained) == total
     assert len(set(drained)) == total
     assert inbox.read_acks(d) == set(drained)
@@ -195,6 +239,45 @@ def test_controller_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
         srv.close()
 
 
+def test_controller_control_error_leaves_message_unacked(tmp_path, monkeypatch):
+    """If Controller.send() raises ControlError (e.g. locked_elsewhere), message stays unacked for retry."""
+    srv = FakeResponses([[say("Delivered on retry.")]])
+    done = threading.Event()
+    try:
+        d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
+        c = control.Controller(d, work)
+        assert c._inbox_watcher is not None
+        c._inbox_watcher.stop()
+        watcher = inbox.InboxWatcher(d, c._on_inbox, is_idle=c._inbox_idle, manual_ack=True)
+
+        orig_send = c.send
+        fail_once = [True]
+
+        def flaky_send(text, images=None, mode="steer", on_accepted=None):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise control.ControlError("locked elsewhere")
+            return orig_send(text, images=images, mode=mode, on_accepted=on_accepted)
+
+        monkeypatch.setattr(c, "send", flaky_send)
+        c.listeners.append(lambda ev: done.set() if ev.get("type") == "idle" else None)
+
+        inbox.append(d, "must not be lost", msg_id="retry-1")
+        # First attempt fails with ControlError -> must NOT ack or advance offset.
+        assert watcher.check_once() is False
+        assert inbox.read_acks(d) == set()
+        assert inbox.has_pending_file(d)
+
+        # Second attempt succeeds -> delivers and acks.
+        assert watcher.check_once() is True
+        assert done.wait(5.0)
+        assert inbox.read_acks(d) == {"retry-1"}
+        assert "must not be lost" in json.dumps(srv.requests[0]["input"])
+        c.close()
+    finally:
+        srv.close()
+
+
 def test_interactive_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
     got_request = threading.Event()
 
@@ -207,6 +290,11 @@ def test_interactive_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
         d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
         app = ui.Interactive(d, work, console=Console(file=io.StringIO(), force_terminal=False, width=80))
         try:
+            # Watcher is NOT started in __init__ (only in run() / start_inbox_watcher()).
+            assert app._inbox_watcher is None
+
+            app._started = True
+            app.start_inbox_watcher()
             assert app._inbox_watcher is not None
             assert app._inbox_watcher.is_alive()
 
@@ -220,7 +308,7 @@ def test_interactive_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
             assert "[inbox from peer] wake tui" in json.dumps(srv.requests[0]["input"])
             assert inbox.read_acks(d) == {"tui-1"}
 
-            # Switching sessions via open() replaces the watcher cleanly.
+            # Switching sessions via open() replaces the watcher cleanly when started.
             old_watcher = app._inbox_watcher
             d2 = session.create(work, interactive=True)
             app.open(d2)
@@ -238,7 +326,7 @@ def test_interactive_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
 
 # ---- opt-out setting: session_inbox = false ----------------------------------------------------------------------- #
 def test_session_inbox_opt_out(tmp_path, monkeypatch):
-    srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("done")]])
+    srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("done")], [call("bash", 2, command="echo hi")], [say("done2")]])
     try:
         d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url, inbox_opt=False)
         meta = json.loads((d / "session.json").read_text(encoding="utf-8"))
@@ -253,6 +341,8 @@ def test_session_inbox_opt_out(tmp_path, monkeypatch):
 
         app = ui.Interactive(d, work, console=Console(file=io.StringIO(), force_terminal=False, width=80))
         try:
+            app._started = True
+            app.start_inbox_watcher()
             assert app._inbox_watcher is None
         finally:
             app.close()
@@ -263,8 +353,16 @@ def test_session_inbox_opt_out(tmp_path, monkeypatch):
         agent.start()
         assert agent.submit("go") == ("replied", "done")
         assert inbox.read_acks(d) == set()
-        assert inbox.inbox_path(d).exists()
+        assert inbox.has_pending_file(d)
         assert "should stay untouched" not in json.dumps(srv.requests)
+
+        # Even if session config.json has session_inbox: true, global session_inbox: false still disables it.
+        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg["session_inbox"] = True
+        (d / "config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+        agent.load_config()
+        assert agent.submit("go again") == ("replied", "done2")
+        assert inbox.read_acks(d) == set()
     finally:
         srv.close()
 
