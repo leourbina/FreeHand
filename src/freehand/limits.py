@@ -132,7 +132,8 @@ def _codex_windows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
 
 def chatgpt() -> dict[str, Any]:
     """The ChatGPT plan's limits as the Codex CLI reports them."""
-    base = {"source": "Codex CLI", "manage": auth.USAGE_URL}
+    # "service" is the name ui.service_text gives a session on this plan: how the page pairs the two
+    base = {"source": "Codex CLI", "manage": auth.USAGE_URL, "service": "ChatGPT plan"}
     codex = find_codex()
     if not codex:
         return {**base, "state": "missing", "install": CODEX_INSTALL, "login": CODEX_LOGIN,

@@ -64,7 +64,10 @@
     </nav>
     <footer class="side-foot">
       <button id="settings" class="quiet" type="button"><span>Settings</span></button>
-      <button id="service" class="quiet" type="button" title="The service this conversation uses" hidden></button>
+      <span id="service-wrap" hidden>
+        <button id="service" class="quiet" type="button" aria-describedby="service-card"></button>
+        <span id="service-card" role="tooltip" hidden></span>
+      </span>
       <span id="about"></span>
     </footer>
   </aside>

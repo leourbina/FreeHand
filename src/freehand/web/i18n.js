@@ -490,6 +490,8 @@
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
   });
   patterns.push(
+    [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
+    [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
     [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
     [/^(.+) · The (.+) API, at (.+)$/, "$1 · $2 接口，地址 $3"],
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],

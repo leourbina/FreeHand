@@ -242,9 +242,26 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
                        color: var(--soft); }
 .side-foot #settings .i { color: var(--muted); }
 .side-foot #settings:hover { color: var(--ink); }
-.side-foot #service { min-width: 0; margin-left: auto; padding: 5px 9px; font-size: 12px; color: var(--muted);
-                      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quota-ring { flex: none; width: 14px; height: 14px; border-radius: 50%;
+  background: conic-gradient(var(--ok) calc(var(--left) * 1%), var(--fill-strong) 0);
+  -webkit-mask: radial-gradient(circle, transparent 4px, #000 4.5px);
+  mask: radial-gradient(circle, transparent 4px, #000 4.5px); }
+.quota-ring.low { background: conic-gradient(var(--red) calc(var(--left) * 1%), var(--fill-strong) 0); }
+#service-wrap { position: relative; min-width: 0; margin-left: auto; display: flex; }
+.side-foot #service { min-width: 0; display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px;
+                      font-size: 12px; color: var(--muted); }
+.side-foot #service .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-foot #service:hover { color: var(--ink); }
+#service-card { position: absolute; right: 0; bottom: 100%; margin-bottom: 8px; z-index: 20; width: 230px;
+  display: none; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 3px 9px; align-items: center;
+  padding: 12px 14px; background: var(--raised); border: 1px solid var(--hair); border-radius: 10px;
+  box-shadow: var(--shadow); font-size: 12.5px; color: var(--ink); }
+#service-wrap:hover #service-card:not([hidden]), #service:focus-visible + #service-card:not([hidden]) {
+  display: grid; }
+#service-card b { grid-column: 1 / -1; font-weight: 600; margin-bottom: 5px; text-transform: capitalize; }
+#service-card .row { display: contents; }
+#service-card .left { font-variant-numeric: tabular-nums; font-weight: 500; }
+#service-card .when { grid-column: 2 / -1; margin-bottom: 6px; font-size: 11.5px; color: var(--muted); }
 .side-foot #about { padding-right: 8px; }
 
 main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%;
@@ -1433,6 +1450,8 @@ dialog.settings .usage-tip b { display: block; margin: 2px 0; font-size: 14px; f
 
 dialog.settings .usage-figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 18px;
   border-top: 1px solid var(--hair); }
+dialog.settings .usage-filter { display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+  margin-bottom: 18px; font-size: 13px; color: var(--muted); }
 dialog.settings .usage-limits-slot:not(:empty) { margin-bottom: 40px; }
 dialog.settings .usage-limits-slot h3 { margin-top: 0; }
 dialog.settings .usage-limits { border: 1px solid var(--hair); border-radius: 16px; background: var(--raised); }

@@ -48,6 +48,7 @@ def test_chatgpt_limits_come_from_the_codex_app_server(codex):
     codex({"result": {"rateLimits": {}, "rateLimitsByLimitId": {"codex": SNAPSHOT}}})
     found = limits.read("chatgpt")
     assert found["state"] == "ok" and found["plan"] == "plus" and found["source"] == "Codex CLI"
+    assert found["service"] == "ChatGPT plan"           # the name a session on this plan has: how the page pairs them
     assert found["windows"] == [
         {"id": "primary", "used_percent": 4.0, "minutes": 300, "resets_at": 1796487151.0},
         {"id": "secondary", "used_percent": 41.5, "minutes": 10080, "resets_at": 1797074431.0}]
@@ -117,3 +118,21 @@ def test_the_sidebar_names_the_service_in_use(monkeypatch, tmp_path):
     assert ui.service_text({"provider": "openai-responses", "auth": "auto"}, "chatgpt") == "ChatGPT plan"
     assert ui.service_text({"provider": "openai-chat", "api_base": "https://llm.example/v1"}) == "llm.example"
     assert ui.service_text({"provider": "openai-chat"}) == "No service set"
+
+
+def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
+    from freehand import ui
+    from test_no_project import record
+    sid = test_workbench.create(client, True)
+    c = client.hub.controller(sid)
+    record(c.dir, "A task", 1)
+
+    def row():
+        return next(r for r in get(client, "usage")[1]["items"] if r["id"] == sid)
+    config = json.loads((c.dir / "config.json").read_text(encoding="utf-8"))
+    assert row()["service"] == ui.service_text(config) and row()["plan"] is (row()["service"] in ui.PLAN_SERVICES)
+    c.agent.meta["auth"] = "chatgpt"                    # as after a call signed with the ChatGPT sign-in
+    c.agent.save_meta()
+    config.update(provider="openai-responses", api_base="https://api.openai.com/v1")
+    (c.dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert (row()["service"], row()["plan"]) == ("ChatGPT plan", True)

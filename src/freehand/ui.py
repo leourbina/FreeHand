@@ -223,6 +223,9 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+
+
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     """The service a session's requests go to, in a few words for the sidebar: whose plan or key is being used.
     *kind* is the credential its last call was signed with, when it has made one."""

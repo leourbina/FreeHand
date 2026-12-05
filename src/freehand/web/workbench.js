@@ -1078,6 +1078,13 @@
       const data = await request("usage");
       if (!active(body)) return;
       let period = "week";
+      // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
+      // service of the conversation in view (or the one a new conversation would use).
+      const current = (view.state || view.overview || {}).service || "";
+      const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
+      let service = current, limitItems = [];
+      const mine = (s) => !service || s.service === service;
+      const onPlan = () => Boolean(service) && data.items.some((s) => s.service === service && s.plan);
       const PERIODS = [["week", tr("7 days", "7 天")], ["month", tr("This month", "本月")],
         ["year", tr("This year", "本年")]];
       const periods = seg(PERIODS, period, (v) => { period = v; draw(); });
@@ -1096,13 +1103,13 @@
       const result = el("div", "usage-result"), draw = () => {
         periods.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", PERIODS[i][0] === period));
         const from = since(period);
-        const found = data.items.filter((s) => s.updated >= from);
+        const found = data.items.filter((s) => s.updated >= from && mine(s));
         const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
         // the same stretch of the period before, so "up 30%" compares like with like
         let change = null;
         {
           const start = since(period, 1), stop = period === "week" ? from : start + (Date.now() / 1000 - from);
-          const earlier = data.items.filter((s) => s.updated >= start && s.updated < stop)
+          const earlier = data.items.filter((s) => s.updated >= start && s.updated < stop && mine(s))
             .reduce((n, s) => n + (s.cost || 0), 0);
           if (earlier > 0) change = cost / earlier - 1;
         }
@@ -1111,8 +1118,12 @@
         const whole = money(cost), cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
         const figure = el("b", "", cents ? whole.slice(0, -3) : whole);
         if (cents) figure.append(el("small", "", cents));
-        const caption = { month: tr("Spent this month", "本月花费"), week: tr("Spent in the last 7 days",
-          "最近 7 天花费"), year: tr("Spent this year", "今年花费") }[period];
+        const caption = onPlan() ? { month: tr("Covered by your plan this month, at API prices",
+          "本月由订阅承担（按 API 价格折算）"), week: tr("Covered by your plan in the last 7 days, at API prices",
+          "最近 7 天由订阅承担（按 API 价格折算）"), year: tr("Covered by your plan this year, at API prices",
+          "今年由订阅承担（按 API 价格折算）") }[period]
+          : { month: tr("Spent this month", "本月花费"), week: tr("Spent in the last 7 days",
+            "最近 7 天花费"), year: tr("Spent this year", "今年花费") }[period];
         total.append(el("span", "label", caption), figure);
         if (change !== null) {
           const was = { month: tr("the same days last month", "上月同期"), week: tr("the 7 days before",
@@ -1125,7 +1136,8 @@
         overview.append(head);
         // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
         overview.append(cost > 0 ? usageChart(found, period)
-          : el("div", "usage-empty", tr("Nothing spent in this period.", "这段时间没有花费。")));
+          : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
+            "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
@@ -1151,14 +1163,22 @@
       };
       // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it
       const limitsBox = el("div", "usage-limits-slot");
+      const drawLimits = () => {
+        const shown = limitItems.filter((item) => !service || item.service === service);
+        limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Plan limits", "订阅额度")),
+          planLimits(shown, () => loadLimits(true))] : []));
+      };
       const loadLimits = async (fresh) => {
         const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));
         if (!active(body)) return;
-        limitsBox.replaceChildren(...(found.items.length ? [el("h3", "", tr("Plan limits", "订阅额度")),
-          planLimits(found.items, () => loadLimits(true))] : []));
+        limitItems = found.items;
+        drawLimits();
       };
       loadLimits(false);
-      body.replaceChildren(limitsBox, result,
+      const filter = el("label", "usage-filter");
+      filter.append(el("span", "", tr("Service", "服务")), select([["", tr("All services", "全部服务")],
+        ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
+      body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
         text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
           + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"
