@@ -351,7 +351,7 @@ class Hub:
             data.pop(name, None)
         if name == "archived" and on:
             data.pop("pinned", None)                         # an archived session is out of the list, pins too
-        path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(path, data)
         c.emit({"type": "flags", "state": c.state()})       # the other tabs
 
     def search(self, q: str, limit: int = 40) -> list[dict[str, Any]]:

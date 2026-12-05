@@ -600,10 +600,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             messages = []
-    (new / "messages.json").write_text(json.dumps(messages, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
-    (new / ".state" / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
     copy.log_to_stderr = False
     copy.start()
@@ -619,7 +619,6 @@ def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
     import fcntl
-    import shutil
     lock = d / ".state" / "session.lock"
     if lock.exists():
         with open(lock, "a+") as f:
@@ -628,7 +627,13 @@ def trash(d: Path) -> Path:
             except BlockingIOError:
                 raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                    "first") from None
-            fcntl.flock(f, fcntl.LOCK_UN)
+            # Held until the folder has moved: a turn starting meanwhile is refused instead of writing into it.
+            return _move_to_trash(d)
+    return _move_to_trash(d)
+
+
+def _move_to_trash(d: Path) -> Path:
+    import shutil
     target = auth.home() / "trash" / d.name
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
@@ -643,7 +648,7 @@ def set_title(d: Path, title: str) -> None:
     path = d / "session.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["title"] = title
-    path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(path, data)
 
 
 TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most "

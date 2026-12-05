@@ -7,6 +7,11 @@ All notable changes to Freehand are recorded here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- An interrupted save no longer hides a session or empties its rewind history: session title, flags, settings and
+  rewind records are written through a temporary file.
+- `freehand gc` keeps the trace of a session in the trash, and keeps `/undo` snapshots of a missing project (such as
+  one on an unmounted drive) until they are older than `--days`.
+- Moving a session to the trash holds its lock until the folder has moved, so a turn starting elsewhere is refused.
 - WebSocket HTTP proxy tunnels bracket IPv6 destination addresses correctly in CONNECT requests.
 - MCP ignores non-object JSON diagnostics on standard output while continuing to read valid protocol replies.
 - MCP tool discovery reports cyclic or incomplete pagination instead of returning duplicate or truncated tool lists.

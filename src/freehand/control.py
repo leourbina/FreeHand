@@ -756,8 +756,7 @@ class Controller:
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
-        (self.dir / "messages.json").write_text(json.dumps(records, ensure_ascii=False, indent=1) + "\n",
-                                                encoding="utf-8")
+        session._atomic_write_json(self.dir / "messages.json", records)
 
     def interrupt(self) -> None:
         with self.lock:
@@ -1005,10 +1004,10 @@ class Controller:
             with open(d / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": round(time.time(), 3), "turn": self.agent.meta.get("turn", 0),
                                     "kind": "rewind", "users": n + 1}) + "\n")
-        (d / "messages.json").write_text(json.dumps(kept, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
-        (d / ".state" / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False
         copy.start()
@@ -1086,7 +1085,7 @@ class Controller:
             changes.update(session.model_changes(self.agent.cfg, value))
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)
-        (self.dir / "config.json").write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(self.dir / "config.json", cfg)
         self.agent.cfg.update(changes)
         if key == "progress_updates":
             self.agent.load_prompt()

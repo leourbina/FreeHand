@@ -255,6 +255,7 @@ def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolat
     (stale_snap / "workdir").write_text(str(tmp_path / "does-not-exist") + "\n")
     old_ts = time.time() - 40 * 86400
     os.utime(old_trash, (old_ts, old_ts))
+    os.utime(stale_snap, (old_ts, old_ts))
 
     cli.main(["doctor"])
     doc_out = capsys.readouterr().out
@@ -292,6 +293,74 @@ def test_gc_retention_starts_when_session_moves_to_trash(web, tmp_path, isolated
     os.utime(dest, None)
     assert cli.main(["gc"]) == 0
     assert not dest.exists()
+
+
+def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_trashed_session(tmp_path, isolated_home):
+    unmounted = isolated_home / "snapshots" / "usb-1234"          # a project on a drive that is not plugged in
+    unmounted.mkdir(parents=True)
+    (unmounted / "workdir").write_text(str(tmp_path / "Volumes" / "usb" / "project") + "\n")
+    folder = session.create(None, interactive=True)
+    trace = isolated_home / "trace" / folder.name
+    trace.mkdir(parents=True)
+    session.trash(folder)
+    clash = isolated_home / "trace" / "20261201-000000-abcdef"    # trashed twice under one name
+    clash.mkdir(parents=True)
+    (isolated_home / "trash" / "20261201-000000-abcdef-1764547200").mkdir(parents=True)
+
+    assert cli.main(["gc"]) == 0
+    assert unmounted.is_dir() and trace.is_dir() and clash.is_dir()
+
+    old_ts = time.time() - 45 * 86400
+    os.utime(unmounted, (old_ts, old_ts))
+    assert cli.main(["gc"]) == 0
+    assert not unmounted.exists()
+
+
+def test_trash_keeps_the_session_lock_until_the_folder_has_moved(isolated_home, monkeypatch):
+    import fcntl
+    folder = session.create(None, interactive=True)
+    lock = folder / ".state" / "session.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.touch()
+    held = []
+    real_move = shutil.move
+
+    def move(src, dst):
+        with open(lock, "a+") as f:                               # what a turn starting in another Freehand does
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except BlockingIOError:
+                held.append(True)
+        return real_move(src, dst)
+
+    monkeypatch.setattr(shutil, "move", move)
+    assert session.trash(folder).is_dir()
+    assert held == [True]
+
+
+@pytest.mark.parametrize("kind", ["title", "messages"])
+def test_an_interrupted_save_leaves_the_previous_session_files(kind, tmp_path, isolated_home, monkeypatch):
+    hub = server.Hub(tmp_path)
+    c = hub.create(None)
+    c.save_messages([{"text": "first"}])
+    session.set_title(c.dir, "Before")
+    real_write = Path.write_text
+
+    def cut_off(self, data, *args, **kwargs):                     # killed halfway through the write
+        real_write(self, data[: len(data) // 2], *args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "write_text", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        if kind == "title":
+            session.set_title(c.dir, "After")
+        else:
+            c.save_messages([{"text": "first"}, {"text": "second"}])
+    monkeypatch.setattr(Path, "write_text", real_write)
+    assert session.info(c.dir).get("title") == "Before"
+    assert c.messages() == [{"text": "first"}]
 
 
 def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys):

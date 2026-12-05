@@ -1980,7 +1980,7 @@ class Interactive:
         path = self.dir / "config.json"
         cfg = json.loads(path.read_text(encoding="utf-8"))
         cfg[key] = value
-        path.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(path, cfg)
 
     def set_config(self, key: str, value: Any) -> None:
         self.set_session_config(key, value)
@@ -2036,7 +2036,7 @@ class Interactive:
             return []
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
-        (self.dir / "messages.json").write_text(json.dumps(records, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(self.dir / "messages.json", records)
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the

@@ -966,6 +966,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     # 1. Trash entries older than --days
     trash = home / "trash"
+    trashed_ids: set[str] = set()
     if trash.is_dir():
         for entry in sorted(trash.iterdir()):
             try:
@@ -975,11 +976,20 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     trashed_at = entry.stat().st_mtime
                 if trashed_at < cutoff:
                     remove(entry, f"trash/{entry.name}")
+                else:
+                    # A session in the trash can still be moved back, so its trace stays with it. A name clash in
+                    # the trash adds "-<unix time>" to the session's name.
+                    name = entry.name
+                    trashed_ids.add(name)
+                    head, _, tail = name.rpartition("-")
+                    if head and tail.isdigit() and len(tail) == 10:
+                        trashed_ids.add(head)
             except OSError:
                 pass
     # 2. Orphaned traces (session deleted)
     sess_dir = session.sessions_dir()
     known_ids = {d.name for d in sess_dir.iterdir() if d.is_dir()} if sess_dir.is_dir() else set()
+    known_ids |= trashed_ids
     trace_root = home / "trace"
     if trace_root.is_dir():
         for entry in sorted(trace_root.iterdir()):
@@ -1007,7 +1017,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
             wf = repo / "workdir"
             if wf.is_file():
                 target = Path(wf.read_text(encoding="utf-8", errors="replace").strip())
-                if not target.exists():
+                # An unmounted drive looks like a deleted project, so the repo also has to be old.
+                if not target.exists() and repo.stat().st_mtime < cutoff:
                     remove(repo, f"snapshots/{repo.name} (missing workdir)")
                     continue
             if not dry and shutil.which("git") and (repo / "HEAD").exists():
