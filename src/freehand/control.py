@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import export, hooks, inputs, session, ui
+from freehand import export, hooks, inbox, inputs, session, ui
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -202,6 +202,7 @@ class Controller:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
+        session.attach(session_dir)
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
@@ -232,7 +233,8 @@ class Controller:
         self.elsewhere = self.locked_elsewhere()
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
-        self.closed = False
+        self._stop = threading.Event()
+        self._inbox_watcher: inbox.InboxWatcher | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -241,6 +243,41 @@ class Controller:
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
                                 and marker.get("outcome") in ("replied", "done") else None)
         threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
+        if self.agent.cfg.get("session_inbox", True) is not False and session.inbox_enabled():
+            self._inbox_watcher = inbox.InboxWatcher(self.dir, self._on_inbox, is_idle=self._inbox_idle)
+            self._inbox_watcher.start()
+
+    @property
+    def closed(self) -> bool:
+        return self._stop.is_set()
+
+    @closed.setter
+    def closed(self, value: bool) -> None:
+        if value:
+            self._stop.set()
+            if self._inbox_watcher is not None:
+                self._inbox_watcher.stop(timeout=0)
+        else:
+            self._stop.clear()
+
+    def close(self) -> None:
+        """Stop background watchers cleanly when this controller is torn down."""
+        self._stop.set()
+        if self._inbox_watcher is not None:
+            self._inbox_watcher.stop()
+
+    def _inbox_idle(self) -> bool:
+        return (not self.busy and not self.closed and not self.elsewhere
+                and not self.locked_elsewhere() and session.credentials_problem(self.agent.cfg) is None)
+
+    def _on_inbox(self, messages: list[dict[str, Any]]) -> None:
+        text = "\n\n".join(inbox.format_message(m) for m in messages)
+        if not text:
+            return
+        try:
+            self.send(text)
+        except ControlError:
+            pass
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
@@ -389,7 +426,8 @@ class Controller:
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
         transcript, so the next message here goes on from it."""
         while not self.closed:
-            time.sleep(WATCH_EVERY_S)
+            if self._stop.wait(WATCH_EVERY_S):
+                break
             if self.busy:
                 continue
             size = self._journal_size()
@@ -452,7 +490,7 @@ class Controller:
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:
-                entry = self.forget_waiting(text, "steer")
+                entry = None if data.get("source") == "inbox" else self.forget_waiting(text, "steer")
                 pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
                             for p in data.get("images", [])]
             self.emit({"type": "user", "text": text, "queued": True,
@@ -643,6 +681,8 @@ class Controller:
                 if stopped is not None:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+            if self._inbox_watcher is not None and not self.closed:
+                self._inbox_watcher.poke()
 
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""

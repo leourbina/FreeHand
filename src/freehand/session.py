@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -46,7 +47,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question",
+                 "next_question", "session_inbox",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -451,6 +452,73 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     return config
 
 
+_PROC_START_CACHE: tuple[int, str | None] | None = None
+
+
+def inbox_enabled(settings: dict[str, Any] | None = None) -> bool:
+    """Whether per-session file inbox watching and draining are enabled (default true)."""
+    data = load_settings() if settings is None else settings
+    return data.get("session_inbox", True) is not False
+
+
+def _parse_proc_stat_start(raw: str) -> str | None:
+    """Extract field 22 (starttime, 1-indexed) from a Linux /proc/<pid>/stat line."""
+    end = raw.rfind(")")
+    if end < 0:
+        return None
+    fields = raw[end + 1:].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def process_start(pid: int | None = None) -> str | None:
+    """Stable process-start string for *pid* (default: current process), or None if unavailable."""
+    global _PROC_START_CACHE
+    target = os.getpid() if pid is None else int(pid)
+    self_pid = os.getpid()
+    if target == self_pid and _PROC_START_CACHE is not None and _PROC_START_CACHE[0] == self_pid:
+        return _PROC_START_CACHE[1]
+    result: str | None = None
+    if sys.platform.startswith("linux"):
+        stat_path = Path("/proc/self/stat" if target == self_pid else f"/proc/{target}/stat")
+        try:
+            result = _parse_proc_stat_start(stat_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            result = None
+    elif sys.platform == "darwin" or "bsd" in sys.platform:
+        try:
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(target)],
+                                 capture_output=True, text=True, timeout=5)
+            if out.returncode == 0:
+                stripped = out.stdout.strip()
+                result = stripped or None
+        except (OSError, subprocess.SubprocessError):
+            result = None
+    if target == self_pid:
+        _PROC_START_CACHE = (self_pid, result)
+    return result
+
+
+def attach(d: Path) -> None:
+    """Record this process's identity (pid, proc_start) and inbox status in <session>/session.json."""
+    path = d / "session.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    data["pid"] = os.getpid()
+    data["proc_start"] = process_start()
+    if inbox_enabled():
+        data["inbox"] = 1
+    else:
+        data.pop("inbox", None)
+    try:
+        _atomic_write_json(path, data)
+    except OSError:
+        pass
+
+
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -473,8 +541,11 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
-    info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
-            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
+    info: dict[str, Any] = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
+                            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive,
+                            "pid": os.getpid(), "proc_start": process_start()}
+    if inbox_enabled():
+        info["inbox"] = 1
     if worktree and project:
         info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
                                                                  for k in ("branch", "base")})

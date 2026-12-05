@@ -39,7 +39,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
+from freehand import (__version__, brand, cli, connections, export, hooks, inbox, inputs, meter, session, style, tui,
                       usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
@@ -1241,6 +1241,9 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self._closed = False
+        self._inbox_watcher: inbox.InboxWatcher | None = None
+        self.setup_due = False
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1249,6 +1252,7 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        self.stop_inbox_watcher()
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1257,15 +1261,47 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
+        session.attach(session_dir)
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        if not self._closed and self.agent.cfg.get("session_inbox", True) is not False and session.inbox_enabled():
+            self._inbox_watcher = inbox.InboxWatcher(session_dir, self._on_inbox, is_idle=self._inbox_idle)
+            self._inbox_watcher.start()
+
+    def stop_inbox_watcher(self) -> None:
+        watcher, self._inbox_watcher = self._inbox_watcher, None
+        if watcher is not None:
+            watcher.stop()
+
+    def close(self) -> None:
+        """Stop background watchers cleanly when the interactive session exits."""
+        self._closed = True
+        self.stop_inbox_watcher()
+
+    def _inbox_idle(self) -> bool:
+        return (not self.busy and not self._closed and self.asking is None and not self.setup_due
+                and session.credentials_problem(self.agent.cfg) is None)
+
+    def _on_inbox(self, messages: list[dict[str, Any]]) -> None:
+        text = "\n\n".join(inbox.format_message(m) for m in messages)
+        if not text:
+            return
+        with self.queue_lock:
+            if self._closed:
+                return
+            if self.busy:
+                self.agent.queue_message(text)
+                return
+            self.renderer.user(text)
+            self.start_turn(text)
+        self.refresh()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "delivered":
+        if kind == "delivered" and data.get("source") != "inbox":
             with self.queue_lock:
                 if self.queued:
                     self.queued.pop(0)
@@ -1590,6 +1626,7 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            self.close()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1660,6 +1697,7 @@ class Interactive:
                 self.interrupt()
                 if self.worker:
                     self.worker.join(30)
+            self.close()
             self.wait_stage(cut=True)
             self.release()
         if self.log is None:
@@ -1796,11 +1834,12 @@ class Interactive:
         return {**COMMANDS, **mine}
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
-        self.agent.reset_cancel()
-        self.busy, self.stopping, self.quit_requested = True, False, False
-        self.turns_started += 1
-        self.turn_t0 = time.time()
-        self.renderer.stream_chars = 0
+        with self.queue_lock:
+            self.agent.reset_cancel()
+            self.busy, self.stopping, self.quit_requested = True, False, False
+            self.turns_started += 1
+            self.turn_t0 = time.time()
+            self.renderer.stream_chars = 0
 
         def work() -> None:
             try:
@@ -1824,6 +1863,8 @@ class Interactive:
                     self.renderer.close_line()
                     self.busy = False
                 self.refresh()
+                if self._inbox_watcher is not None and not self._closed:
+                    self._inbox_watcher.poke()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
         self.worker.start()
@@ -3065,6 +3106,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
+    session.attach(session_dir)
     workdir = Path(agent.cfg.get("workdir") or Path.cwd())
     hooks.attach(agent, session_dir, workdir)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else

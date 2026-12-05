@@ -351,6 +351,24 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | what happens when a turn longer than 30 seconds ends |
 | `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
+| `session_inbox` | `true`, `false` | `true` | drain `<session>/inbox.jsonl` for external messages and wake idle sessions; `false` turns watching off and omits `"inbox": 1` from `session.json` |
+
+### Per-session inbox and process identity
+
+Each session directory records `"pid"`, `"proc_start"` (a process start identifier used to detect PID reuse) and,
+unless `session_inbox` is `false`, `"inbox": 1` in `session.json` when created or attached.
+
+External tools can deliver text messages to a running session by appending one JSON object per line (up to 256 KiB)
+to `<session>/inbox.jsonl`:
+
+```json
+{"id": "msg-1", "text": "Tests finished", "from": "ci", "at": "2026-12-05T16:00:00Z"}
+```
+
+`id` and `text` must be non-empty strings; `from` and `at` are optional. Malformed or oversized lines are skipped, and
+nothing in the file is executed. Freehand drains pending lines at each mid-turn step and wakes idle terminal, web and
+desktop sessions when valid messages arrive. Consumed IDs are appended to `<session>/inbox.ack.jsonl` (`{"id", "at"}`)
+so retries are ignored and never double-deliver.
 
 ## A session's own `config.json`
 
@@ -369,6 +387,7 @@ numbers and usage totals remain cumulative. `max_cost_usd` still limits the tota
 | Variable | Meaning |
 |---|---|
 | `FREEHAND_HOME` | where all of the above lives, instead of `~/.freehand` |
+| `FREEHAND_SESSION` | path to the current session directory (set in `bash` tool subprocesses, and used by the standalone runtime) |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | API keys; any other name can be set with `api_key_env` |
 | `VISUAL`, `EDITOR` | the editor `/context` and Ctrl-G open |
 | `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the GitHub source, such as a local checkout |
