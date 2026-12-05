@@ -1080,7 +1080,9 @@
       let period = "week";
       // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
       // service of the conversation in view (or the one a new conversation would use).
-      const current = (view.state || view.overview || {}).service || "";
+      // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
+      const known = data.items.some((s) => s.service);
+      const current = known ? (view.state || view.overview || {}).service || "" : "";
       const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
       let service = current, limitItems = [];
       const mine = (s) => !service || s.service === service;
@@ -1178,6 +1180,7 @@
       const filter = el("label", "usage-filter");
       filter.append(el("span", "", tr("Service", "服务")), select([["", tr("All services", "全部服务")],
         ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
+      filter.hidden = !services.length;
       body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
         text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "

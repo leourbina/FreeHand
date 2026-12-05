@@ -76,3 +76,43 @@ def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chr
     assert chrome_page.eval("$('dialog').scrollWidth <= $('dialog').clientWidth")
     review_screenshots(chrome_page, "usage-narrow")
     assert not chrome_page.exceptions
+
+
+def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    mine = chrome_page.eval("view.state.service")
+    assert mine
+    chrome_page.eval("""(() => {
+      const now = Date.now() / 1000, row = (id, service, plan, cost) => ({ id, updated: now - 60, cost, plan, service,
+        cost_known: true, model: 'gpt-6.1-sol', input: 1000, output: 10 });
+      const items = [row('a', %r, false, 5), row('b', 'ChatGPT plan', true, 2),
+                     row('c', 'gateway.example', false, 40)];
+      const limits = [{ id: 'chatgpt', name: 'ChatGPT', service: 'ChatGPT plan', state: 'ok', plan: 'plus',
+        source: 'Codex CLI', windows: [
+          { id: 'primary', minutes: 300, used_percent: 4, resets_at: now + 9000 },
+          { id: 'secondary', minutes: 10080, used_percent: 41, resets_at: now + 500000 }] }];
+      const real = window.fetch, answer = (data) => Promise.resolve(new Response(JSON.stringify(data)));
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage') ? answer({ items, note: '' })
+        : String(path).startsWith('/api/workbench/limits') ? answer({ items: limits }) : real(path, options);
+    })()""" % mine)
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-filter select'))")
+    picked = "document.querySelector('dialog.settings .usage-filter select')"
+    assert chrome_page.eval(f"[{picked}.value, [...{picked}.options].map(o => o.textContent)]") \
+        == [mine, ["All services", mine, "ChatGPT plan", "gateway.example"]]
+    total = "document.querySelector('.usage-total b').textContent"
+    assert chrome_page.eval(total) == "$5.00"
+    assert not chrome_page.eval("Boolean(document.querySelector('.usage-limits'))")     # not this service's limits
+    choose = picked + ".value = %r; " + picked + ".dispatchEvent(new Event('change'))"
+    chrome_page.eval(choose % "ChatGPT plan")
+    chrome_page.wait_for(f"{total} === '$2.00'")
+    assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") \
+        == "Covered by your plan in the last 7 days, at API prices"
+    assert chrome_page.eval("[...document.querySelectorAll('.usage-limit')].map(r => "
+                            "[r.querySelector('.what b').textContent, r.querySelector('.left').textContent, "
+                            "r.querySelector('.ring').style.getPropertyValue('--left')])") \
+        == [["5h limit", "96% left", "96"], ["Weekly limit", "59% left", "59"]]
+    chrome_page.eval(choose % "")
+    chrome_page.wait_for(f"{total} === '$47.00'")
+    assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") == "Spent in the last 7 days"
