@@ -619,17 +619,16 @@ def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
     import fcntl
-    lock = d / ".state" / "session.lock"
-    if lock.exists():
-        with open(lock, "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                                   "first") from None
-            # Held until the folder has moved: a turn starting meanwhile is refused instead of writing into it.
-            return _move_to_trash(d)
-    return _move_to_trash(d)
+    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
+    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
+    (d / ".state").mkdir(exist_ok=True)
+    with open(d / ".state" / "session.lock", "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                               "first") from None
+        return _move_to_trash(d)
 
 
 def _move_to_trash(d: Path) -> Path:
