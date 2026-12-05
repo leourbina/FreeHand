@@ -243,10 +243,10 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
 .side-foot #settings .i { color: var(--muted); }
 .side-foot #settings:hover { color: var(--ink); }
 .quota-ring { flex: none; width: 14px; height: 14px; border-radius: 50%;
-  background: conic-gradient(var(--ok) calc(var(--left) * 1%), var(--fill-strong) 0);
+  background: conic-gradient(var(--fill-strong) calc((100 - var(--left)) * 1%), var(--ok) 0);
   -webkit-mask: radial-gradient(circle, transparent 4px, #000 4.5px);
   mask: radial-gradient(circle, transparent 4px, #000 4.5px); }
-.quota-ring.low { background: conic-gradient(var(--red) calc(var(--left) * 1%), var(--fill-strong) 0); }
+.quota-ring.low { background: conic-gradient(var(--fill-strong) calc((100 - var(--left)) * 1%), var(--red) 0); }
 #service-wrap { position: relative; min-width: 0; margin-left: auto; display: flex; }
 .side-foot #service { min-width: 0; display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px;
                       font-size: 12px; color: var(--muted); }
@@ -1467,12 +1467,13 @@ dialog.settings .usage-limit .what b { display: block; font-size: 13.5px; font-w
 dialog.settings .usage-limit .what span { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
 dialog.settings .usage-limit .left { font-size: 13.5px; font-weight: 500; color: var(--ink);
   font-variant-numeric: tabular-nums; }
+/* what is used empties the ring clockwise from the top; what is left is the coloured rest */
 dialog.settings .usage-limit .ring { width: 22px; height: 22px; border-radius: 50%;
-  background: conic-gradient(var(--ok) calc(var(--left) * 1%), var(--fill-strong) 0);
+  background: conic-gradient(var(--fill-strong) calc((100 - var(--left)) * 1%), var(--ok) 0);
   -webkit-mask: radial-gradient(circle, transparent 6.5px, #000 7px);
   mask: radial-gradient(circle, transparent 6.5px, #000 7px); }
-dialog.settings .usage-limit .ring.low { background: conic-gradient(var(--red) calc(var(--left) * 1%),
-  var(--fill-strong) 0); }
+dialog.settings .usage-limit .ring.low { background: conic-gradient(var(--fill-strong)
+  calc((100 - var(--left)) * 1%), var(--red) 0); }
 dialog.settings .usage-limit-hint p.lede { margin: 6px 0 12px; }
 dialog.settings .usage-limit-hint .steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 dialog.settings .usage-limit-hint code { font: 12px/1.5 var(--mono); padding: 4px 9px; border-radius: 7px;

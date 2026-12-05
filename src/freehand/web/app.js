@@ -2527,8 +2527,8 @@ function modelName(name, text) {
   return span;
 }
 
-// The service beside Settings. Where it reports what is left of a plan (/api/workbench/limits), a ring shows the
-// tightest limit and hovering lists them all; a service that reports nothing is a name only.
+// The service beside Settings. Where it reports what is left of a plan (/api/workbench/limits), a ring shows its
+// shortest limit and hovering lists them all; a service that reports nothing is a name only.
 const serviceLimits = { name: null, item: null, at: 0, asking: false, drawn: "" };
 function limitName(w) {
   return w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
@@ -2555,7 +2555,9 @@ function paintService() {
     $("service-wrap").hidden = !name;
     node.replaceChildren(el("span", "name", name || ""));
     node.title = windows.length ? "" : "The service this conversation uses";
-    if (windows.length) node.prepend(ring(Math.min(...windows.map(left))));
+    // the shortest window is the one a long task runs into first: of five hours and a week, the five hours
+    const first = [...windows].sort((a, b) => (a.minutes || Infinity) - (b.minutes || Infinity))[0];
+    if (first) node.prepend(ring(left(first)));
   }
   card.hidden = !windows.length;
   if (!windows.length) return;

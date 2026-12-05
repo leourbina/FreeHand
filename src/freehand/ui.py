@@ -235,11 +235,14 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     except Exception:  # noqa: BLE001  a provider this version does not know
         own = ""
-    via = f" via {urlparse_host(base)}" if base and own and base != own else ""
     if provider == providers.COPILOT:
         return "GitHub Copilot"
+    if base and own and base != own:
+        # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
+        # and Claude is not three
+        return urlparse_host(base)
     if provider == "anthropic":
-        return f"Anthropic API{via}"
+        return "Anthropic API"
     if provider == "openai-chat":
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
@@ -247,7 +250,7 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         return urlparse_host(base) if base else "No service set"
     if kind == "chatgpt" or (not kind and plan_signs(cfg)):
         return "ChatGPT plan"
-    return f"OpenAI API{via}"
+    return "OpenAI API"
 
 
 def plan_text(agent: Agent) -> str:
