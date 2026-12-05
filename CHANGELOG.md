@@ -6,6 +6,10 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Settings → Usage shows how much of a ChatGPT plan is left and when each limit resets, read from the Codex CLI when
+  it is installed and signed in; without it, the page says how to install it (#162).
+
 ### Fixed
 - WebSocket HTTP proxy tunnels bracket IPv6 destination addresses correctly in CONNECT requests.
 - MCP ignores non-object JSON diagnostics on standard output while continuing to read valid protocol replies.

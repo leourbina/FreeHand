@@ -289,6 +289,66 @@
   }
   // a bar for each day (each month, for the year), each painted as the bars of the README's benchmark chart; the
   // hovered one says what was spent then and by then
+  // How much of each plan is left, for the services that report it (/api/workbench/limits). Every service is drawn
+  // the same way from the same shape; one that needs a program this machine lacks says which.
+  function planLimits(items, again) {
+    const box = el("div", "usage-limits");
+    const until = (t) => {
+      const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
+      const h = Math.floor(mins % 1440 / 60), m = mins % 60;
+      const span = d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+      return tr(`Resets in ${span}`, `${span} 后重置`);
+    };
+    const name = (w) => w.minutes >= 10080 ? tr("Weekly limit", "每周限额")
+      : w.minutes >= 1440 ? tr(`${Math.round(w.minutes / 1440)}-day limit`, `${Math.round(w.minutes / 1440)} 天限额`)
+        : w.minutes ? tr(`${Math.round(w.minutes / 60)}h limit`, `${Math.round(w.minutes / 60)} 小时限额`)
+          : tr("Limit", "限额");
+    for (const item of items) {
+      const group = el("div", "usage-limit-group"), head = el("div", "usage-limit-head");
+      head.append(el("b", "", item.name));
+      if (item.plan) head.append(el("span", "plan", item.plan));
+      group.append(head);
+      if (item.state === "ok") {
+        for (const w of item.windows) {
+          const left = Math.round(100 - w.used_percent), row = el("div", "usage-limit"), what = el("div", "what");
+          what.append(el("b", "", name(w)), el("span", "", w.resets_at ? until(w.resets_at) : ""));
+          const ring = el("span", "ring" + (left <= 10 ? " low" : ""));
+          ring.style.setProperty("--left", String(left));
+          ring.setAttribute("aria-hidden", "true");
+          row.append(what, el("span", "left", tr(`${left}% left`, `剩余 ${left}%`)), ring);
+          group.append(row);
+        }
+      } else {
+        const missing = item.state === "missing", hint = el("div", "usage-limit-hint");
+        hint.append(text(missing ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
+          + "which is not installed on this computer. Install it and sign in to see your limits here.",
+          `${item.name} 只通过 ${item.source} 提供订阅的剩余额度，而这台电脑尚未安装。安装并登录后即可在这里查看。`)
+          : item.state === "signed_out" ? tr(`The ${item.source} is installed but not signed in.`,
+            `${item.source} 已安装但尚未登录。`)
+            : tr(`The ${item.source} could not report your limits.`, `${item.source} 未能返回额度。`)
+              + (item.detail ? ` ${item.detail}` : "")));
+        const steps = el("div", "steps");
+        for (const command of missing ? [item.install, item.login] : [item.login]) {
+          if (command) steps.append(el("code", "", command));
+        }
+        steps.append(button(tr("Check again", "重新检查"), again));
+        hint.append(steps);
+        group.append(hint);
+      }
+      const foot = el("p", "lede fine-print", item.state === "ok"
+        ? tr(`Reported by the ${item.source} for the account it is signed in to. `,
+          `由 ${item.source} 按其登录的账号报告。`) : "");
+      if (item.manage) {
+        const link = el("a", "", tr("Manage usage ↗", "管理用量 ↗"));
+        link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
+        foot.append(link);
+      }
+      group.append(foot);
+      box.append(group);
+    }
+    return box;
+  }
+
   function usageChart(found, period) {
     const buckets = usageBuckets(found, period), n = buckets.length;
     const top = Math.max(...buckets.map((b) => b.cost), 0.01);
@@ -1069,7 +1129,16 @@
             "部分模型没有已知价格，总计未包含它们。")));
         }
       };
-      body.replaceChildren(result,
+      // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it
+      const limitsBox = el("div", "usage-limits-slot");
+      const loadLimits = async (fresh) => {
+        const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));
+        if (!active(body)) return;
+        limitsBox.replaceChildren(...(found.items.length ? [el("h3", "", tr("Plan limits", "订阅额度")),
+          planLimits(found.items, () => loadLimits(true))] : []));
+      };
+      loadLimits(false);
+      body.replaceChildren(limitsBox, result,
         text(data.note, "lede fine-print"),
         text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
           + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"

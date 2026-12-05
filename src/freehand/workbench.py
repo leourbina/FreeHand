@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, session, workbench_state
+from freehand import __version__, limits, session, workbench_state
 from freehand.runtime import auth
 from freehand.terminals import Terminal
 
@@ -350,6 +350,13 @@ class Workbench:
                 rows.append(row)
             return {"items": rows,
               "note": "Local session estimates, not a provider bill or remaining subscription quota."}
+        if action == "limits":
+            rows = []
+            for cred in self.hub.credentials():      # a service nothing can report on has no row: none is made up
+                found = limits.read(cred["id"], data.get("fresh") == "1") if cred["present"] else None
+                if found:
+                    rows.append({"id": cred["id"], "name": cred["name"], **found})
+            return {"items": rows}
         if action == "model-metadata":
             model = data.get("model", "")
             require(isinstance(model, str) and len(model) <= 500, "Invalid model ID.")
