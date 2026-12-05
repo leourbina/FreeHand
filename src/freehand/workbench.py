@@ -451,7 +451,7 @@ class Workbench:
         return None
 
     def post(self, action: str, data: dict) -> dict:
-        if action in ("state", "endpoint-key", "advanced", "connection", "connection-models"):
+        if action in ("state", "endpoint-key", "advanced", "connection", "connection-models", "limits-install"):
             return self._post(action, data)
         with self.lock:
             return self._post(action, data)
@@ -462,6 +462,9 @@ class Workbench:
             if action == "connection-models":
                 return connections.models(data, self.hub.cwd)
             return connections.mutate(data)
+        if action == "limits-install":           # minutes of npm: not under the lock the other actions share
+            require(data.get("confirm") is True, "Confirm the installation first.")
+            return limits.install(str(data.get("service") or ""))
         if action == "state":
             return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
         if action == "restore":

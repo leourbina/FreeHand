@@ -82,3 +82,38 @@ def test_limits_lists_only_services_in_use_that_can_report(client, monkeypatch):
     rows[0]["present"] = True
     items = get(client, "limits")[1]["items"]
     assert [(r["id"], r["name"], r["state"]) for r in items] == [("chatgpt", "ChatGPT", "missing")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in is a script with a shebang line")
+def test_install_runs_the_fixed_npm_command_only_when_confirmed(client, tmp_path, monkeypatch):
+    bin_dir, log = tmp_path / "bin", tmp_path / "npm.log"
+    bin_dir.mkdir()
+    npm = bin_dir / "npm"                   # "installs" by writing a codex next to itself, and records its arguments
+    npm.write_text(f"#!{sys.executable}\nimport sys, pathlib\npathlib.Path({str(log)!r}).write_text(' '.join("
+                   f"sys.argv[1:]))\nc = pathlib.Path({str(bin_dir / 'codex')!r})\nc.write_text('#!/bin/sh\\n')\n"
+                   "c.chmod(0o755)\n", encoding="utf-8")
+    npm.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(limits.Path, "home", lambda: tmp_path)
+    limits._cache.clear()
+    assert limits.read("chatgpt")["can_install"] is True
+    post = test_workbench.post
+    assert post(client, "limits-install", service="chatgpt")[0] == 400 and not log.exists()
+    assert post(client, "limits-install", service="chatgpt; rm -rf ~", confirm=True)[1]["ok"] is False
+    assert not log.exists()
+    assert post(client, "limits-install", service="chatgpt", confirm=True)[1]["ok"] is True
+    assert log.read_text() == "install -g @openai/codex"
+    assert limits.find_codex() == str(bin_dir / "codex") and "chatgpt" not in limits._cache
+
+
+def test_the_sidebar_names_the_service_in_use(monkeypatch, tmp_path):
+    from freehand import ui
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path))
+    assert ui.service_text({"provider": "anthropic"}) == "Anthropic API"
+    assert ui.service_text({"provider": "anthropic", "api_base": "http://127.0.0.1:4000"}) \
+        == "Anthropic API via 127.0.0.1:4000"
+    assert ui.service_text({"provider": "copilot"}) == "GitHub Copilot"
+    assert ui.service_text({"provider": "openai-responses", "auth": "api_key"}) == "OpenAI API"
+    assert ui.service_text({"provider": "openai-responses", "auth": "auto"}, "chatgpt") == "ChatGPT plan"
+    assert ui.service_text({"provider": "openai-chat", "api_base": "https://llm.example/v1"}) == "llm.example"
+    assert ui.service_text({"provider": "openai-chat"}) == "No service set"

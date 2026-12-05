@@ -2539,6 +2539,10 @@ function drawModel() {
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
   view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
   chip.append(icon("down"));
+  // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
+  const service = from.service || "";
+  $("service").textContent = service;
+  $("service").hidden = !service;
   chip.hidden = !from.model;
 }
 
@@ -5500,6 +5504,7 @@ $("scrim").addEventListener("click", () => {
   if (app.classList.contains("nav")) { app.classList.remove("nav"); drawSideButtons(); } else closeDrawer();
 });
 $("settings").addEventListener("click", () => openSettings());
+$("service").addEventListener("click", () => openSettings("account"));
 $("model").addEventListener("click", () => pickModelAndEffort());
 $("drawer-close").addEventListener("click", closeDrawer);
 $("latest").addEventListener("click", () => {

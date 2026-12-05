@@ -428,7 +428,7 @@ class Hub:
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
-                "models_scope": ui.models_scope(fresh),
+                "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
                 "projects": projects, "projects_total": total, "pinned": pinned,
                 "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
                 "efforts": list(ui.EFFORTS),

@@ -28,6 +28,7 @@ from freehand import __version__
 from freehand.runtime import auth
 
 CODEX_TIMEOUT_S = 15
+INSTALL_TIMEOUT_S = 300
 CACHE_S = 60                    # the page may be opened often; the service is asked at most this often
 CODEX_INSTALL = "npm install -g @openai/codex"
 CODEX_LOGIN = "codex login"
@@ -50,6 +51,32 @@ def find_codex() -> str | None:
         if os.access(place / "codex", os.X_OK):
             return str(place / "codex")
     return None
+
+
+def find_npm() -> str | None:
+    found = shutil.which("npm")
+    if found:
+        return found
+    node = shutil.which("node")
+    beside = Path(os.path.realpath(node)).parent / "npm" if node else None
+    return str(beside) if beside and os.access(beside, os.X_OK) else None
+
+
+def install_codex() -> dict[str, Any]:
+    """Install the Codex CLI with npm, as the person asked with the page's button. The command is fixed: nothing the
+    page sends becomes part of it."""
+    npm = find_npm()
+    if not npm:
+        return {"ok": False, "detail": "npm was not found. Install Node.js first, then try again."}
+    try:
+        done = subprocess.run([npm, *CODEX_INSTALL.split()[1:]], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=INSTALL_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "detail": "The installation did not finish in time."}
+    except OSError as exc:
+        return {"ok": False, "detail": str(exc)[:300]}
+    tail = "\n".join((done.stderr or done.stdout or "").strip().splitlines()[-6:])[:600]
+    return {"ok": done.returncode == 0 and find_codex() is not None, "detail": tail}
 
 
 def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], timeout: float) -> list[dict[str, Any]]:
@@ -108,7 +135,8 @@ def chatgpt() -> dict[str, Any]:
     base = {"source": "Codex CLI", "manage": auth.USAGE_URL}
     codex = find_codex()
     if not codex:
-        return {**base, "state": "missing", "install": CODEX_INSTALL, "login": CODEX_LOGIN}
+        return {**base, "state": "missing", "install": CODEX_INSTALL, "login": CODEX_LOGIN,
+                "can_install": find_npm() is not None}
     try:
         # account/read first: it refreshes a token that has expired since Codex was last used
         _, limits = _rpc([codex, "app-server"], [("account/read", {"refreshToken": True}),
@@ -129,6 +157,20 @@ def chatgpt() -> dict[str, Any]:
 
 
 READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt}
+
+
+INSTALLERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": install_codex}
+
+
+def install(service: str) -> dict[str, Any]:
+    """Install the program that reports *service*'s limits, then forget what was read before it was there."""
+    installer = INSTALLERS.get(service)
+    if installer is None:
+        return {"ok": False, "detail": "Nothing to install for this service."}
+    result = installer()
+    with _lock:
+        _cache.pop(service, None)
+    return result
 
 
 def read(service: str, fresh: bool = False) -> dict[str, Any] | None:

@@ -8,7 +8,10 @@ All notable changes to Freehand are recorded here. The format follows
 
 ### Added
 - Settings → Usage shows how much of a ChatGPT plan is left and when each limit resets, read from the Codex CLI when
-  it is installed and signed in; without it, the page says how to install it (#162).
+  it is installed and signed in; without it, the page says how to install it and offers a button that does so
+  after a confirmation that names the exact command (#162).
+- The sidebar shows, beside Settings, which service the open conversation uses: a ChatGPT plan, GitHub Copilot, an
+  API key or a server of your own.
 
 ### Fixed
 - WebSocket HTTP proxy tunnels bracket IPv6 destination addresses correctly in CONNECT requests.

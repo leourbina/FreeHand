@@ -331,6 +331,26 @@
         for (const command of missing ? [item.install, item.login] : [item.login]) {
           if (command) steps.append(el("code", "", command));
         }
+        if (missing && item.can_install) {
+          steps.append(button(tr("Install Codex CLI…", "安装 Codex CLI…"), async () => {
+            // the button only asks; what will run is spelled out, and nothing runs until the person agrees
+            const yes = await confirmDialog(tr("Install the Codex CLI?", "安装 Codex CLI？"),
+              tr(`Freehand will run “${item.install}” on this computer. That downloads OpenAI's Codex command-line `
+                + "program from the npm registry and installs it for your user account, next to your other global "
+                + "npm programs. Nothing else is changed, and Freehand does not read Codex's sign-in. Afterwards, "
+                + `run “${item.login}” in a terminal to sign in. You can remove it later with `
+                + "“npm uninstall -g @openai/codex”.",
+              `Freehand 将在这台电脑上运行“${item.install}”：从 npm 仓库下载 OpenAI 的 Codex 命令行程序，并安装到`
+                + "你的用户账号下（与其他全局 npm 程序放在一起）。不会改动其他内容，Freehand 也不会读取 Codex 的登录"
+                + `信息。安装后请在终端运行“${item.login}”登录。之后可用“npm uninstall -g @openai/codex”卸载。`),
+              tr("Install", "安装"));
+            if (!yes) return;
+            const done = await post("limits-install", { service: item.id, confirm: true });
+            if (!done.ok) toast(tr("Codex CLI was not installed.", "Codex CLI 未能安装。")
+              + (done.detail ? ` ${done.detail}` : ""));
+            await again();
+          }, "ink"));
+        }
         steps.append(button(tr("Check again", "重新检查"), again));
         hint.append(steps);
         group.append(hint);
