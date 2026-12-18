@@ -223,10 +223,34 @@ def read_pending(d: Path) -> tuple[list[dict[str, str]], Cursor | None]:
     return [], None
 
 
+def _windows_append(f: BinaryIO, data: bytes) -> int:
+    """The Windows CRT implements O_APPEND as seek then write. Request an append from the kernel instead."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(f.fileno()))
+    # Even a native append can become a size check and a separate write under Wine. Serialize helper writers
+    # on one byte far beyond the data. Readers never touch it, and closing the handle releases it on failure.
+    guard = Overlapped(OffsetHigh=0x40000000)
+    if not ctypes.windll.kernel32.LockFileEx(handle, 2, 0, 1, 0, ctypes.byref(guard)):  # LOCKFILE_EXCLUSIVE_LOCK
+        raise ctypes.WinError()
+    end = Overlapped(Offset=0xffffffff, OffsetHigh=0xffffffff)
+    written = wintypes.DWORD()
+    if not ctypes.windll.kernel32.WriteFile(handle, data, len(data), ctypes.byref(written), ctypes.byref(end)):
+        raise ctypes.WinError()
+    return written.value
+
+
 def _append_bytes(path: Path, data: bytes) -> None:
     with _file(path, "ab") as f:
-        # A writer gets one O_APPEND write per record. Do not retry a short write after another writer's line.
-        if f.write(data) != len(data):
+        # Do not retry a short write after another writer's line.
+        written = _windows_append(f, data) if os.name == "nt" else f.write(data)
+        if written != len(data):
             raise OSError("incomplete append to inbox")
 
 

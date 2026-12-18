@@ -388,8 +388,11 @@ A local tool can send a message by appending one UTF-8 JSON object and a newline
 {"id": "build-42", "text": "Tests finished", "from": "ci", "at": "2026-12-05T16:00:00Z"}
 ```
 
-Write the whole line in one append (`O_APPEND`) on a local filesystem. Leave the file in place. The limit is
-256 KiB **including the newline**. `id` and `text` must be nonblank strings. IDs cannot contain control characters.
+Write the whole line in one append on a local filesystem. Leave the file in place. On POSIX, use `O_APPEND`
+without taking a lock. For tools writing from Windows, use the Python helper in each writer, for example
+`freehand.inbox.append(Path(directory), "Tests finished", msg_id="build-42")`. It serializes Windows appends
+independently of readers. The limit is 256 KiB **including the newline**.
+`id` and `text` must be nonblank strings. IDs cannot contain control characters.
 `from` and `at` are optional. Freehand skips malformed and oversized records and waits for the newline on a partial
 write. It strips terminal controls, keeps tabs and line breaks in the text, and displays a sender as
 `[inbox from ci] Tests finished`.

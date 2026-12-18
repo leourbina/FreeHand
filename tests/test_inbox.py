@@ -142,8 +142,9 @@ def test_duplicate_ids_are_suppressed_and_do_not_wake_watcher(tmp_path):
     assert not inbox.has_pending_file(d)
 
 
-def test_concurrent_lockfree_o_append_writers_lose_nothing(tmp_path):
-    """Real lock-free O_APPEND writers (never acquiring .inbox.lock) racing with drain() never lose lines."""
+@pytest.mark.parametrize("raw", [False, True] if os.name == "posix" else [False])
+def test_concurrent_lockfree_writers_lose_nothing(tmp_path, raw):
+    """The helper and independent POSIX O_APPEND writers can race drain() without taking the readers' lock."""
     d = tmp_path / "sess"
     d.mkdir()
     p = inbox.inbox_path(d)
@@ -163,8 +164,11 @@ def test_concurrent_lockfree_o_append_writers_lose_nothing(tmp_path):
         try:
             start_barrier.wait()
             for i in range(per_writer):
-                line = (json.dumps({"id": f"w{wid}-{i}", "text": f"msg {wid}-{i}"}) + "\n").encode("utf-8")
-                _write_raw(p, line)
+                ident, text = f"w{wid}-{i}", f"msg {wid}-{i}"
+                if raw:
+                    _write_raw(p, (json.dumps({"id": ident, "text": text}) + "\n").encode("utf-8"))
+                else:
+                    inbox.append(d, text, msg_id=ident)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -405,6 +409,18 @@ def test_process_start_none_fallback_on_unsupported_platform(monkeypatch):
     monkeypatch.setattr(session, "_PROC_START_CACHE", None)
     monkeypatch.setattr(session.sys, "platform", "win32")
     assert session.process_start() is None
+
+
+def test_inbox_can_check_settings_without_posix_owner_ids(tmp_path, monkeypatch):
+    home = tmp_path / "non-posix"
+    home.mkdir()
+    home.chmod(0o755)
+    monkeypatch.setenv("FREEHAND_HOME", str(home))
+    with monkeypatch.context() as m:
+        m.delattr(os, "getuid", raising=False)
+        assert session.inbox_enabled(session_cfg={})
+    (home / "config.json").write_text('{"session_inbox":false}')
+    assert not session.inbox_enabled(session_cfg={})
 
 
 def test_complete_lines_at_the_byte_limit_and_an_oversized_partial_line(tmp_path):
