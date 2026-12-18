@@ -20,7 +20,7 @@ freehand models           # the models you can use (--provider for another provi
 freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
 freehand web              # the same sessions in a browser window (see below)
-freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
+freehand mcp              # list, add (--persistent for long-lived stdio), remove, log in or out (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
 freehand doctor           # offline environment and security self-check (no API calls)
@@ -157,19 +157,35 @@ Freehand gives the model one tool, bash, and MCP does not change that: a server 
 
 ```bash
 freehand mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes   # a server started as a process
-freehand mcp add docs --url https://example.com/mcp --header 'Authorization=Bearer ${DOCS_TOKEN}'   # one over HTTP
-freehand mcp login docs           # sign in to an OAuth 2.1 HTTP server (`freehand mcp logout docs` signs out)
+freehand mcp add docs --url https://example.com/mcp   # a Streamable HTTP server
+freehand mcp login docs           # sign in through the browser if the server uses OAuth
+freehand mcp tools docs           # check the connection
+freehand mcp logout docs          # sign out, keeping the server in the list
 freehand mcp                      # list them; `freehand mcp remove NAME` removes one
 freehand mcp tools files          # a server's tools, one line each
 freehand mcp tools files read_file   # one tool with its description and input schema
 freehand mcp call files read_file '{"path": "todo.md"}'
 ```
 
-Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
-read from the environment at each call, so a token does not have to be in the file. For HTTP servers that use
-OAuth 2.1, `freehand mcp login NAME` discovers the server's OAuth endpoints, runs a browser sign-in with PKCE, and
-stores tokens in `~/.freehand/auth.json` (mode `0600`); requests attach and refresh the Bearer token automatically
-unless an explicit `Authorization` header is configured.
+Servers are kept under `mcp_servers` in `~/.freehand/config.json`. For a server with a static token, add
+`--header 'Authorization=Bearer ${DOCS_TOKEN}'` to the `mcp add` command. Freehand expands `${NAME}` in `--env` and
+`--header` values at each call. A nonempty `Authorization` header takes precedence over a saved OAuth sign-in.
+
+For OAuth 2.1, use the complete HTTPS endpoint. Freehand allows HTTP on loopback for local servers. It does
+not follow server redirects. Run `freehand mcp login NAME` to discover the authorization server and sign in with
+PKCE (S256). Only this command opens a browser. Use `--no-open` to open the printed link yourself,
+`--scope 'read write'` to select scopes, or `--port 8124` if the provider requires a fixed callback port. The browser
+must be able to reach `http://127.0.0.1:PORT/callback` on the machine running Freehand.
+
+Freehand registers a client when the server supports dynamic registration. For a preregistered client, add
+`"oauth": {"client_id": "your-client-id"}` alongside `url` in the server entry. If the provider requires a secret,
+set `client_secret` inside `oauth` to an environment reference such as `${DOCS_CLIENT_SECRET}`. Freehand supports
+`client_secret_basic` and `client_secret_post` via `token_endpoint_auth_method`.
+
+`freehand mcp` and `/mcp` mark signed-in servers. Tokens and client credentials are saved by endpoint URL in
+`~/.freehand/auth.json` (mode `0600`). Servers configured with the same URL share that sign-in. Freehand refreshes
+the token near expiry or once after an HTTP 401. If the grant expires, run `freehand mcp login NAME` again.
+Use `freehand mcp logout NAME` before removing a server to forget the credentials and attempt revocation.
 
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the

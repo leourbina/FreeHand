@@ -846,9 +846,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     if action == "list":
         for name, spec in known.items():
             tag = " (persistent)" if spec.get("persistent") else ""
-            if spec.get("url") and mcp_oauth.has_token(str(spec["url"])):
-                tag += " (signed in)"
-            label = "ACP session server" if "_acp_socket" in spec else mcp.describe(spec)
+            label = "ACP session server" if "_acp_socket" in spec else mcp.describe(spec, show_login=True)
             print(f"{name}  {label}{tag}")
         if not known:
             print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
@@ -893,15 +891,14 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         if not spec.get("url"):
             print(f"{args.server} is a local command server, not an HTTP server.", file=sys.stderr)
             return 2
-        if action == "logout":
-            removed = mcp_oauth.logout(str(spec["url"]))
-            print(f"Signed out of {args.server}." if removed else f"Not signed in to {args.server}.")
-            return 0
         try:
-            mcp_oauth.login(
-                str(spec["url"]), spec=spec, port=args.port, scope=args.scope,
-                open_browser=(lambda _: None) if args.no_open else None,
-            )
+            if action == "logout":
+                removed = mcp_oauth.logout(str(spec["url"]))
+                print(f"Signed out of {args.server}." if removed else f"Not signed in to {args.server}.")
+                return 0
+            mcp_oauth.login(str(spec["url"]), spec=spec, port=args.port, scope=args.scope,
+                            open_browser=(lambda _: None) if args.no_open else None,
+                            notify=lambda text: print(text, flush=True))
         except mcp_oauth.OAuthError as exc:
             print(f"{args.server}: {exc}", file=sys.stderr)
             return 1

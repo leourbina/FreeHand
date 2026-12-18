@@ -36,7 +36,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, mcp_oauth
+from freehand import __version__
 from freehand.runtime import auth, pylaunch
 
 PROTOCOL = "2025-06-18"
@@ -70,9 +70,22 @@ def servers(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if isinstance(found, dict) else {}
 
 
-def describe(spec: dict[str, Any]) -> str:
+def _uses_oauth(spec: dict[str, Any]) -> bool:
+    # Headers from an ACP client are literal and private to that session, even for a URL we know.
+    headers = spec.get("headers") or {}
+    if spec.get("_literal") or not isinstance(headers, dict):
+        return False
+    return not any(str(k).lower() == "authorization" and expand(v).strip() for k, v in headers.items())
+
+
+def describe(spec: dict[str, Any], *, show_login: bool = False) -> str:
     if spec.get("url"):
-        return str(spec["url"])
+        url = str(spec["url"])
+        if show_login and _uses_oauth(spec):
+            from freehand import mcp_oauth
+            if mcp_oauth.has_token(url):
+                return url + " (signed in)"
+        return url
     return " ".join([str(spec["command"]), *map(str, spec.get("args") or [])])
 
 
@@ -160,9 +173,11 @@ class Http:
     """A server at a URL: each message is a POST; its answer is one JSON message, or an event stream of them."""
 
     def __init__(self, spec: dict[str, Any], name: str = "") -> None:
-        self.name = name
-        self.spec = spec
+        self.name, self.spec = name, spec
+        self.oauth = _uses_oauth(spec)
         self.url = str(spec["url"])
+        if not isinstance(spec.get("headers") or {}, dict):
+            raise McpError("HTTP headers must be a mapping of names to values")
         value = str if spec.get("_literal") else expand
         self.headers = {str(k): value(v) for k, v in (spec.get("headers") or {}).items()}
         self.session: str | None = None
@@ -170,91 +185,69 @@ class Http:
         self.inbox: deque[dict[str, Any]] = deque()
         self.timeout = TIMEOUT_S
 
-    def _has_explicit_auth(self) -> bool:
-        return any(k.lower() == "authorization" and v.strip() for k, v in self.headers.items())
+    def _open(self, req: urllib.request.Request) -> Any:
+        if not self.oauth:
+            return _OPENER.open(req, timeout=self.timeout)
+        from freehand import mcp_oauth
+        problem = "the OAuth sign-in has expired"
+        try:
+            timeout = min(self.timeout, mcp_oauth.DEFAULT_TIMEOUT_S)
+            for token in mcp_oauth.access_tokens(self.url, spec=self.spec, timeout=timeout):
+                if token:
+                    req.add_header("Authorization", f"Bearer {token}")
+                try:
+                    return _OPENER.open(req, timeout=self.timeout)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 401:
+                        raise
+                    exc.close()
+                    problem = "the server answered HTTP 401 (unauthorized)"
+        except mcp_oauth.OAuthError as exc:
+            raise McpError(str(exc)) from None
+        raise McpError(f"{problem}; run `freehand mcp login {self.name or '<name>'}` to sign in")
 
-    def _build_headers(self, bearer: str | None = None) -> dict[str, str]:
-        base = {k: v for k, v in self.headers.items() if not (bearer and k.lower() == "authorization")}
+    def send(self, message: dict[str, Any]) -> None:
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   "User-Agent": f"freehand/{__version__}", **base}
-        if bearer:
-            headers["Authorization"] = f"Bearer {bearer}"
+                   "User-Agent": f"freehand/{__version__}", **self.headers}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         if self.version:
             headers["MCP-Protocol-Version"] = self.version
-        return headers
-
-    def _post(self, message: dict[str, Any], headers: dict[str, str]) -> None:
         req = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), headers=headers, method="POST")
-        with _OPENER.open(req, timeout=self.timeout) as resp:
-            self.session = resp.headers.get("Mcp-Session-Id") or self.session
-            kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
-            if kind == "text/event-stream":
-                data: list[str] = []
-                wanted = message.get("id") if "method" in message else None
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                    if line.startswith("data:"):
-                        data.append(line[5:].lstrip())
-                    elif not line and data:
-                        self._take("\n".join(data))
-                        data = []
-                        if wanted is not None and any(m.get("id") == wanted and "method" not in m
-                                                     and ("result" in m or "error" in m) for m in self.inbox):
-                            break
-                if data:
-                    self._take("\n".join(data))
-            else:
-                body = resp.read()
-                if body.strip():
-                    self._take(body.decode("utf-8", "replace"))
-
-    def send(self, message: dict[str, Any]) -> None:
-        explicit_auth = self.spec.get("_literal") or self._has_explicit_auth()
-        used_token: str | None = None
-        oauth_timeout = min(self.timeout, mcp_oauth.DEFAULT_TIMEOUT_S)
-        if not explicit_auth:
-            try:
-                used_token = mcp_oauth.get_access_token(self.url, spec=self.spec, timeout=oauth_timeout)
-            except mcp_oauth.OAuthError as exc:
-                raise McpError(str(exc)) from None
-        headers = self._build_headers(bearer=used_token)
         try:
-            self._post(message, headers)
-        except mcp_oauth.OAuthError as exc:
-            raise McpError(str(exc)) from None
+            with self._open(req) as resp:
+                self.session = resp.headers.get("Mcp-Session-Id") or self.session
+                kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+                if kind == "text/event-stream":
+                    data: list[str] = []
+                    wanted = message.get("id") if "method" in message else None
+                    for raw in resp:
+                        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                        if line.startswith("data:"):
+                            data.append(line[5:].lstrip())
+                        elif not line and data:
+                            self._take("\n".join(data))
+                            data = []
+                            if wanted is not None and any(m.get("id") == wanted and "method" not in m
+                                                         and ("result" in m or "error" in m) for m in self.inbox):
+                                break
+                    if data:
+                        self._take("\n".join(data))
+                else:
+                    body = resp.read()
+                    if body.strip():
+                        self._take(body.decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            if exc.code == 401 and not explicit_auth:
-                refreshed: str | None = None
-                try:
-                    refreshed = mcp_oauth.refresh_access_token(
-                        self.url, spec=self.spec, failed_token=used_token, timeout=oauth_timeout
-                    )
-                except mcp_oauth.OAuthError:
-                    refreshed = None
-                if refreshed:
-                    try:
-                        self._post(message, self._build_headers(bearer=refreshed))
-                        return
-                    except mcp_oauth.OAuthError as retry_exc:
-                        raise McpError(str(retry_exc)) from None
-                    except urllib.error.HTTPError as retry_exc:
-                        exc = retry_exc
-                    except (urllib.error.URLError, TimeoutError, OSError) as retry_exc:
-                        reason = getattr(retry_exc, "reason", retry_exc)
-                        raise McpError(f"could not reach {self.url} ({reason})") from None
-                if exc.code == 401:
-                    target = self.name or "<name>"
-                    raise McpError(
-                        f"the server answered HTTP 401 (unauthorized); run `freehand mcp login {target}` to sign in"
-                    ) from None
             if exc.code in (301, 302, 303, 307, 308):
                 where = exc.headers.get("Location") or "another address"
+                exc.close()
                 raise McpError(f"the server redirected (HTTP {exc.code}) to {where}; redirects are not followed, "
                                "because the configured headers are for this address only. Check the complete "
                                "endpoint with the service provider before changing the server's url") from None
-            detail = exc.read().decode("utf-8", "replace")[:500].strip()
+            with exc:
+                # Some servers include a rejected bearer credential in the error body.
+                private = self.oauth and req.has_header("Authorization")
+                detail = "" if private else exc.read(500).decode("utf-8", "replace").strip()
             raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise McpError(f"could not reach {self.url} ({getattr(exc, 'reason', exc)})") from None

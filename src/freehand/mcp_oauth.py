@@ -7,9 +7,10 @@ token storage/refresh in $FREEHAND_HOME/auth.json (mode 0600) under the "mcp_oau
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
-import html
 import json
+import math
 import re
 import secrets
 import threading
@@ -17,10 +18,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from freehand import __version__
+from freehand import __version__, mcp
 from freehand.runtime import auth
 
 CALLBACK_PATH = "/callback"
@@ -32,130 +34,100 @@ TERMINAL_REFRESH_ERRORS = {
     "invalid_refresh_token", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused",
 }
 
-_AUTH_PARAM_RE = re.compile(r'([A-Za-z0-9_!#$%&\'*+.^`|~-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))')
+_BEARER = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+MAX_RESPONSE_BYTES = 1 << 20
 
 
 class OAuthError(Exception):
     """What went wrong during MCP OAuth discovery, sign-in, or token refresh."""
 
 
-def validate_url(url: str, label: str = "URL") -> str:
-    """Ensure *url* uses https://, or http:// on a loopback address only."""
-    if not isinstance(url, str) or not url.strip():
+def validate_url(url: str, label: str = "URL", *, server_url: str | None = None) -> str:
+    """Only an explicitly configured local server can use loopback OAuth endpoints."""
+    if not isinstance(url, str) or not url:
         raise OAuthError(f"missing {label}")
-    parsed = urllib.parse.urlsplit(url.strip())
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise OAuthError(f"invalid {label}: {url!r}")
-    if parsed.scheme == "https":
-        return url.strip()
-    if parsed.scheme == "http" and host in LOOPBACK_HOSTS:
-        return url.strip()
-    raise OAuthError(f"refusing non-HTTPS {label}: {url!r} (only https:// or loopback http:// is allowed)")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise OAuthError(f"invalid {label}") from None
+    if (not host or port == 0 or not re.fullmatch(r"(?:[\w.-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", parsed.netloc)
+            or not url.isascii() or not url.isprintable() or any(c in url for c in " #\\")):
+        raise OAuthError(f"invalid {label}")
+    local = host in LOOPBACK_HOSTS
+    if local and server_url and urllib.parse.urlsplit(server_url).hostname not in LOOPBACK_HOSTS:
+        raise OAuthError(f"refusing loopback {label} for a remote MCP server")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
+        raise OAuthError(f"refusing non-HTTPS {label} (only https:// or loopback http:// is allowed)")
+    return url
 
 
 def normalize_server_url(url: str) -> str:
-    """Canonical key for storing an HTTP MCP server's OAuth state in auth.json."""
-    parsed = urllib.parse.urlsplit(url.strip())
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if ":" in host and not host.startswith("["):
+    """Keep distinct paths and queries separate, even when only a trailing slash differs."""
+    parsed = urllib.parse.urlsplit(validate_url(url, "server URL"))
+    host = parsed.hostname
+    if ":" in host:
         host = f"[{host}]"
-    port = parsed.port
-    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
-    netloc = f"{host}:{port}" if port and port != default_port else host
-    path = parsed.path.rstrip("/")
-    return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
+    if parsed.port and parsed.port != (443 if parsed.scheme == "https" else 80):
+        host += f":{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path or "/", parsed.query, ""))
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        validate_url(newurl, "redirect URL")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
-
-
-def _urlopen(req: urllib.request.Request, timeout: float = DEFAULT_TIMEOUT_S) -> Any:
-    validate_url(req.full_url, "endpoint URL")
-    return _OPENER.open(req, timeout=timeout)
-
-
-def _get_json(url: str, timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
-    validate_url(url, "metadata URL")
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": f"freehand/{__version__}"})
-    with _urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-    data = json.loads(raw.decode("utf-8", "replace")) if raw.strip() else {}
-    if not isinstance(data, dict):
-        raise OAuthError(f"expected JSON object from {url}")
-    return data
-
-
-def _post_json(url: str, payload: dict[str, Any], timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+def _request_json(url: str, timeout: float, data: bytes | None = None,
+                  headers: dict[str, str] | None = None) -> dict[str, Any]:
     validate_url(url, "endpoint URL")
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": f"freehand/{__version__}",
-        },
-    )
-    with _urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-    data = json.loads(raw.decode("utf-8", "replace")) if raw.strip() else {}
-    if not isinstance(data, dict):
-        raise OAuthError(f"expected JSON object from {url}")
-    return data
+    req = urllib.request.Request(url, data=data, headers={
+        "Accept": "application/json", "User-Agent": auth.USER_AGENT, **(headers or {}),
+    })
+    # The same no-redirect opener protects client credentials, authorization codes and refresh tokens.
+    with mcp._OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise OAuthError("OAuth response exceeds 1 MiB")
+    obj = json.loads(raw) if raw.strip() else {}
+    if not isinstance(obj, dict):
+        raise OAuthError("expected an OAuth JSON object")
+    return obj
 
 
 def _post_form(url: str, fields: dict[str, str], headers: dict[str, str] | None = None,
                timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
-    validate_url(url, "token endpoint")
-    req_headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        "User-Agent": f"freehand/{__version__}",
-        **(headers or {}),
-    }
-    req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode("ascii"),
-                                 method="POST", headers=req_headers)
-    with _urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-    data = json.loads(raw.decode("utf-8", "replace")) if raw.strip() else {}
-    if not isinstance(data, dict):
-        raise OAuthError(f"expected JSON object from {url}")
-    return data
+    return _request_json(url, timeout, urllib.parse.urlencode(fields).encode("ascii"),
+                         {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})})
+
+
+def _error_code(exc: urllib.error.HTTPError) -> str | None:
+    with exc:
+        try:
+            code = auth.error_code(exc.read(8192).decode("utf-8", "replace"))
+        except (OSError, HTTPException, RecursionError):
+            return None
+    return code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else None
 
 
 def parse_www_authenticate(header_values: list[str] | str | None) -> dict[str, str]:
     """Extract Bearer challenge parameters from WWW-Authenticate header(s)."""
-    if not header_values:
-        return {}
-    values = [header_values] if isinstance(header_values, str) else list(header_values)
+    values = [header_values] if isinstance(header_values, str) else header_values or []
     for raw in values:
-        m = re.search(r"(?:^|,\s*)Bearer\s+(.*)$", raw, flags=re.IGNORECASE)
-        if not m:
-            continue
-        rest = m.group(1)
         params: dict[str, str] = {}
-        pos = 0
-        while pos < len(rest):
-            while pos < len(rest) and rest[pos] in " \t,":
-                pos += 1
-            if pos >= len(rest):
-                break
-            pm = _AUTH_PARAM_RE.match(rest, pos)
-            if not pm:
-                break
-            key = pm.group(1).lower()
-            val = re.sub(r"\\(.)", r"\1", pm.group(2)) if pm.group(2) is not None else pm.group(3)
-            params[key] = val
-            pos = pm.end()
+        bearer = False
+        # A quoted realm may contain a comma and even the name of another authentication scheme.
+        for item in urllib.request.parse_http_list(raw):
+            scheme = re.match(r"^([\w-]+)\s+([^\s=].*)", item)
+            if scheme:
+                if params:
+                    break
+                bearer = scheme[1].lower() == "bearer"
+                item = scheme[2]
+            if not bearer:
+                continue
+            key, sep, value = item.partition("=")
+            key, value = key.strip().lower(), value.strip()
+            if sep and key and value:
+                if key in params:
+                    raise OAuthError("duplicate Bearer challenge parameter")
+                params[key] = value[1:-1] if value.startswith('"') and value.endswith('"') else value
         if params:
             return params
     return {}
@@ -166,23 +138,26 @@ def _probe_www_authenticate(server_url: str, timeout: float = DEFAULT_TIMEOUT_S)
     validate_url(server_url, "server URL")
     payload = json.dumps({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+        "params": {"protocolVersion": mcp.PROTOCOL, "capabilities": {},
                    "clientInfo": {"name": "freehand", "version": __version__}},
     }).encode("utf-8")
     req = urllib.request.Request(
         server_url, data=payload, method="POST",
         headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                 "User-Agent": f"freehand/{__version__}"},
+                 "User-Agent": auth.USER_AGENT},
     )
     try:
-        with _urlopen(req, timeout=timeout):
+        with mcp._OPENER.open(req, timeout=timeout):
             return {}
     except urllib.error.HTTPError as exc:
-        if exc.code == 401:
-            return parse_www_authenticate(exc.headers.get_all("WWW-Authenticate"))
+        with exc:
+            if exc.code == 401:
+                return parse_www_authenticate(exc.headers.get_all("WWW-Authenticate"))
+            if 300 <= exc.code < 400:
+                raise OAuthError(f"the MCP server redirected (HTTP {exc.code}); check the configured URL") from None
         return {}
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return {}
+    except (OSError, HTTPException, ValueError):
+        raise OAuthError("could not reach the MCP server to discover OAuth settings") from None
 
 
 def _origin(url: str) -> str:
@@ -193,7 +168,7 @@ def _origin(url: str) -> str:
 def _prm_candidates(server_url: str, advertised: str | None) -> list[str]:
     urls: list[str] = []
     if advertised:
-        urls.append(validate_url(advertised, "resource_metadata URL"))
+        urls.append(validate_url(advertised, "resource_metadata URL", server_url=server_url))
     parsed = urllib.parse.urlsplit(server_url)
     origin = _origin(server_url)
     path = parsed.path.rstrip("/")
@@ -219,65 +194,69 @@ def _as_metadata_candidates(issuer_url: str) -> list[str]:
     ]
 
 
+def _metadata(url: str, timeout: float) -> dict[str, Any]:
+    try:
+        return _request_json(url, timeout)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+    except (OSError, HTTPException, ValueError, RecursionError):
+        pass
+    return {}
+
+
 def discover(server_url: str, www_authenticate: dict[str, str] | None = None,
              timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
-    """Discover OAuth 2.1 metadata for *server_url* via RFC 9728, RFC 8414, and OIDC well-known fallbacks."""
+    """Discover the resource and issuer, checking both identities before accepting any endpoints."""
     validate_url(server_url, "server URL")
     challenge = www_authenticate if www_authenticate is not None else _probe_www_authenticate(server_url, timeout)
-
+    advertised = challenge.get("resource_metadata")
+    origin = _origin(server_url)
+    resource = server_url
+    issuer = origin
     prm: dict[str, Any] = {}
-    for candidate in _prm_candidates(server_url, challenge.get("resource_metadata")):
-        try:
-            data = _get_json(candidate, timeout=timeout)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+    for candidate in _prm_candidates(server_url, advertised):
+        data = _metadata(candidate, timeout)
+        if "authorization_servers" not in data and "resource" not in data:
             continue
-        if data.get("authorization_servers") or data.get("resource"):
-            prm = data
-            break
+        # A root well-known document can describe the origin. A challenge is for this exact resource.
+        allowed = {normalize_server_url(server_url)}
+        if candidate != advertised and candidate == f"{origin}/.well-known/oauth-protected-resource":
+            allowed.add(normalize_server_url(origin))
+        resource = data.get("resource", server_url)
+        if normalize_server_url(resource) not in allowed:
+            raise OAuthError("OAuth resource does not match the MCP server URL")
+        servers = data.get("authorization_servers")
+        if not isinstance(servers, list) or not servers:
+            raise OAuthError("protected resource metadata is missing authorization_servers")
+        issuer = validate_url(servers[0], "authorization server URL", server_url=server_url)
+        if "?" in issuer:
+            raise OAuthError("the OAuth issuer must not have a query")
+        prm = data
+        break
 
-    auth_servers = prm.get("authorization_servers")
-    if isinstance(auth_servers, list) and auth_servers and isinstance(auth_servers[0], str):
-        issuer_url = validate_url(auth_servers[0], "authorization_server URL")
+    for candidate in _as_metadata_candidates(issuer):
+        meta = _metadata(candidate, timeout)
+        if meta.get("authorization_endpoint") and meta.get("token_endpoint"):
+            break
     else:
-        issuer_url = _origin(server_url)
+        raise OAuthError("could not discover OAuth metadata for this MCP server")
+    if meta.get("issuer") != issuer:
+        raise OAuthError("authorization server metadata does not match the expected issuer")
+    methods = meta.get("code_challenge_methods_supported")
+    if not isinstance(methods, list) or "S256" not in methods:
+        raise OAuthError("authorization server does not advertise PKCE S256")
 
-    as_meta: dict[str, Any] = {}
-    for candidate in _as_metadata_candidates(issuer_url):
-        try:
-            data = _get_json(candidate, timeout=timeout)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
-            continue
-        if data.get("authorization_endpoint") and data.get("token_endpoint"):
-            as_meta = data
-            break
-    if not as_meta:
-        raise OAuthError(f"could not discover OAuth metadata for {server_url}")
-
-    auth_ep = validate_url(str(as_meta["authorization_endpoint"]), "authorization_endpoint")
-    token_ep = validate_url(str(as_meta["token_endpoint"]), "token_endpoint")
-    reg_ep = validate_url(str(as_meta["registration_endpoint"]), "registration_endpoint") \
-        if as_meta.get("registration_endpoint") else None
-    rev_ep = validate_url(str(as_meta["revocation_endpoint"]), "revocation_endpoint") \
-        if as_meta.get("revocation_endpoint") else None
-
-    methods = as_meta.get("code_challenge_methods_supported")
-    if isinstance(methods, list) and methods and "S256" not in methods:
-        raise OAuthError("authorization server does not support PKCE S256")
-
-    resource = validate_url(str(prm["resource"]), "resource") if prm.get("resource") else None
     scope = challenge.get("scope") or ""
     if not scope and isinstance(prm.get("scopes_supported"), list):
-        scope = " ".join(str(s) for s in prm["scopes_supported"] if isinstance(s, str) and s.strip())
-
-    return {
-        "issuer": str(as_meta.get("issuer") or issuer_url),
-        "authorization_endpoint": auth_ep,
-        "token_endpoint": token_ep,
-        "registration_endpoint": reg_ep,
-        "revocation_endpoint": rev_ep,
-        "resource": resource,
-        "scope": scope,
+        scope = " ".join(s for s in prm["scopes_supported"] if isinstance(s, str) and s.strip())
+    result = {
+        "issuer": issuer, "resource": resource, "scope": scope,
+        "require_iss": meta.get("authorization_response_iss_parameter_supported") is True,
+        "token_endpoint_auth_methods_supported": meta.get("token_endpoint_auth_methods_supported"),
     }
+    for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint", "revocation_endpoint"):
+        result[key] = validate_url(meta[key], key, server_url=server_url) if meta.get(key) else None
+    return result
 
 
 def register_client(registration_endpoint: str, redirect_uri: str,
@@ -291,75 +270,73 @@ def register_client(registration_endpoint: str, redirect_uri: str,
         "token_endpoint_auth_method": "none",
     }
     try:
-        data = _post_json(registration_endpoint, payload, timeout=timeout)
+        data = _request_json(registration_endpoint, timeout, json.dumps(payload).encode(),
+                             {"Content-Type": "application/json"})
     except urllib.error.HTTPError as exc:
-        code = auth.error_code(exc.read().decode("utf-8", "replace"))
-        raise OAuthError(f"dynamic client registration failed (HTTP {exc.code}, {code or 'no error code'})") from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise OAuthError(f"dynamic client registration failed ({exc})") from None
-    if not data.get("client_id"):
+        exc.close()
+        raise OAuthError(f"dynamic client registration failed (HTTP {exc.code})") from None
+    except (OSError, HTTPException, ValueError, RecursionError):
+        raise OAuthError("dynamic client registration failed") from None
+    if not isinstance(data.get("client_id"), str) or not data["client_id"].strip():
         raise OAuthError("dynamic client registration response is missing client_id")
     return data
 
 
 class _LoopbackCallback:
-    """Loopback listener on 127.0.0.1 for the OAuth 2.1 browser redirect."""
+    """One pending authorization, bound to the exact IPv4 loopback redirect URI."""
 
     def __init__(self, state: str, port: int = 0) -> None:
-        self.state = state
         self.result: dict[str, str] = {}
-        self.state_mismatches = 0
-        self._lock = threading.Lock()
         self.done = threading.Event()
+        lock = threading.Lock()
         cb = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a: Any) -> None:
-                pass
+            def log_message(self, *args: Any) -> None:
+                pass  # The request line contains the authorization code.
 
             def _page(self, status: int, text: str) -> None:
-                safe = html.escape(text)
-                body = (f"<!doctype html><meta charset=utf-8><title>Freehand MCP</title>"
-                        f"<body style='font-family:system-ui;padding:3em'><p>{safe}</p></body>").encode("utf-8")
+                body = text.encode("utf-8")
                 self.send_response(status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
-                parsed = urllib.parse.urlsplit(self.path)
-                if parsed.path != CALLBACK_PATH:
+                path, _, query = self.path.partition("?")
+                if path != CALLBACK_PATH or self.headers.get_all("Host") != [f"127.0.0.1:{cb.port}"]:
                     self._page(404, "Not found.")
                     return
-                with cb._lock:
-                    if cb.done.is_set():
-                        self._page(200, "Sign-in already completed. You can close this window.")
-                        return
-                    q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
-                    if not secrets.compare_digest(q.get("state") or "", cb.state):
-                        cb.state_mismatches += 1
-                        self._page(400, "State mismatch: this callback does not match the pending sign-in.")
-                        return
-                    if q.get("error"):
-                        status, msg = 400, "Sign-in was not completed. You can close this window."
-                    elif not q.get("code"):
-                        status, msg = 400, "The callback did not contain an authorization code."
-                        q = {"error": "missing_code"}
-                    else:
-                        status = 200
-                        msg = "Signed in to MCP server. You can close this window and return to the terminal."
-                    cb.result = q
-                    cb.done.set()
-                self._page(status, msg)
+                fields = urllib.parse.parse_qs(query, keep_blank_values=True)
+                if any(len(fields.get(key, [])) > 1 for key in ("state", "code", "error", "iss")):
+                    self._page(400, "Duplicate OAuth parameters.")
+                    return
+                q = {k: v[0] for k, v in fields.items()}
+                given = q.get("state", "")
+                if not given.isascii() or not secrets.compare_digest(given, state):
+                    self._page(400, "State mismatch. Return to the original sign-in page.")
+                    return
+                if bool(q.get("code")) == bool(q.get("error")):
+                    self._page(400, "Expected an authorization code or an error.")
+                    return
+                with lock:
+                    if not cb.done.is_set():
+                        cb.result = q
+                        cb.done.set()
+                if cb.result.get("error"):
+                    self._page(400, "Sign-in was not completed. You can close this window.")
+                else:
+                    self._page(200, "Response received. Return to the terminal to check sign-in.")
 
         try:
             self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        except OSError as exc:
-            raise OAuthError(f"could not listen on 127.0.0.1:{port} ({exc.strerror or exc})") from None
-        self.server.daemon_threads = True
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        except (OSError, OverflowError) as exc:
+            raise OAuthError(f"could not listen on 127.0.0.1:{port} ({exc})") from None
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
 
     @property
     def redirect_uri(self) -> str:
@@ -370,211 +347,209 @@ class _LoopbackCallback:
         self.server.server_close()
 
 
-def _expand(value: Any) -> str:
-    import os
-    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), str(value))
-
-
-def _static_client(spec: dict[str, Any] | None) -> tuple[str | None, str | None, str | None]:
-    """Optional static client_id, client_secret, and scope from server config."""
-    if not isinstance(spec, dict):
-        return None, None, None
-    oauth_cfg = spec.get("oauth") if isinstance(spec.get("oauth"), dict) else {}
-    cid = oauth_cfg.get("client_id") or spec.get("client_id")
-    csec = oauth_cfg.get("client_secret") or spec.get("client_secret")
-    scope = oauth_cfg.get("scope") or spec.get("scope")
-    return (
-        _expand(cid).strip() or None if cid else None,
-        _expand(csec).strip() or None if csec else None,
-        _expand(scope).strip() or None if scope else None,
-    )
+def _static_client(spec: dict[str, Any] | None) -> dict[str, str]:
+    spec = spec or {}
+    config = spec.get("oauth") if isinstance(spec.get("oauth"), dict) else {}
+    client = {}
+    for key in ("client_id", "client_secret", "scope", "token_endpoint_auth_method"):
+        value = config.get(key) or spec.get(key)
+        if value:
+            client[key] = mcp.expand(value).strip()
+            if not client[key]:
+                raise OAuthError(f"oauth.{key} is empty; check the environment variable in config.json")
+    if client.get("client_secret") and not client.get("client_id"):
+        raise OAuthError("set oauth.client_id with oauth.client_secret in config.json")
+    return client
 
 
 def _token_auth_headers_and_fields(client_id: str, client_secret: str | None,
                                    auth_method: str | None) -> tuple[dict[str, str], dict[str, str]]:
+    if auth_method not in (None, "none", "client_secret_basic", "client_secret_post"):
+        raise OAuthError("unsupported token endpoint authentication method")
+    if auth_method in ("client_secret_basic", "client_secret_post") and not client_secret:
+        raise OAuthError("the token endpoint requires a client secret")
     if client_secret and auth_method == "client_secret_basic":
-        enc_id = urllib.parse.quote(client_id, safe="")
-        enc_sec = urllib.parse.quote(client_secret, safe="")
-        raw = base64.b64encode(f"{enc_id}:{enc_sec}".encode("utf-8")).decode("ascii")
+        enc_id = urllib.parse.quote_plus(client_id)
+        enc_sec = urllib.parse.quote_plus(client_secret)
+        raw = base64.b64encode(f"{enc_id}:{enc_sec}".encode("ascii")).decode("ascii")
         return {"Authorization": f"Basic {raw}"}, {}
     fields = {"client_id": client_id}
-    if client_secret:
+    if client_secret and auth_method != "none":
         fields["client_secret"] = client_secret
     return {}, fields
 
 
 def _apply_tokens(record: dict[str, Any], token: dict[str, Any]) -> None:
     access = token.get("access_token")
-    if not access or not isinstance(access, str):
-        raise OAuthError("token response is missing access_token")
-    record["access_token"] = access
-    record["token_type"] = str(token.get("token_type") or "Bearer")
-    if token.get("refresh_token"):
-        record["refresh_token"] = str(token["refresh_token"])
-    if token.get("scope"):
-        record["scope"] = str(token["scope"])
+    if not isinstance(access, str) or not _BEARER.fullmatch(access):
+        raise OAuthError("token response is missing a valid access_token")
+    if str(token.get("token_type", "Bearer")).lower() != "bearer":
+        raise OAuthError("the MCP server must issue Bearer tokens")
+    if "refresh_token" in token and not isinstance(token["refresh_token"], str):
+        raise OAuthError("invalid refresh_token in token response")
     expires_in = token.get("expires_in")
     if expires_in is not None:
         try:
-            record["expires_at"] = time.time() + float(expires_in)
-        except (TypeError, ValueError):
-            record.pop("expires_at", None)
+            lifetime = float(expires_in)
+        except (TypeError, ValueError, OverflowError):
+            raise OAuthError("invalid expires_in in token response") from None
+        if isinstance(expires_in, bool) or not math.isfinite(lifetime) or lifetime <= 0:
+            raise OAuthError("invalid expires_in in token response")
+        record["expires_at"] = time.time() + lifetime
+        # A fixed one-minute margin would rotate a short-lived token on every MCP message.
+        record["refresh_at"] = record["expires_at"] - min(REFRESH_MARGIN_S, lifetime / 10)
     else:
         record.pop("expires_at", None)
-    record["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        record.pop("refresh_at", None)
+    record.update(access_token=access, token_type="Bearer")
+    for key in ("refresh_token", "scope"):
+        if token.get(key):
+            record[key] = token[key]
 
 
 def _is_fresh(record: dict[str, Any]) -> bool:
-    if not record.get("access_token"):
+    access = record.get("access_token")
+    if not isinstance(access, str) or not _BEARER.fullmatch(access):
         return False
-    exp = record.get("expires_at")
-    if exp is None:
+    if str(record.get("token_type", "Bearer")).lower() != "bearer":
+        return False
+    if record.get("expires_at") is None:
         return True
     try:
-        return float(exp) - REFRESH_MARGIN_S > time.time()
-    except (TypeError, ValueError):
+        until = float(record["expires_at"])
+        if record.get("refresh_token"):
+            until = min(until, float(record.get("refresh_at", until - REFRESH_MARGIN_S)))
+        return math.isfinite(until) and time.time() < until
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
-def _load_bucket(data: dict[str, Any]) -> dict[str, Any]:
-    bucket = data.get("mcp_oauth")
-    if not isinstance(bucket, dict):
-        bucket = {}
-        data["mcp_oauth"] = bucket
-    return bucket
+@contextlib.contextmanager
+def _locked(store: auth.Store) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    try:
+        with store._locked():
+            data = store.load()
+            bucket = data.setdefault("mcp_oauth", {})
+            if not isinstance(bucket, dict):
+                raise OAuthError("invalid mcp_oauth entry in auth.json")
+            yield data, bucket
+    except (OSError, ValueError, AttributeError, RecursionError):
+        raise OAuthError("could not read or update auth.json") from None
 
 
 def get_record(server_url: str, store: auth.Store | None = None) -> dict[str, Any] | None:
-    key = normalize_server_url(server_url)
-    st = store or auth.Store()
     try:
-        data = st.load()
-    except (OSError, ValueError):
+        key = normalize_server_url(server_url)
+        bucket = (store or auth.Store()).load().get("mcp_oauth")
+    except (OAuthError, OSError, ValueError, AttributeError, RecursionError):
         return None
-    bucket = data.get("mcp_oauth")
-    if not isinstance(bucket, dict):
-        return None
-    rec = bucket.get(key)
+    rec = bucket.get(key) if isinstance(bucket, dict) else None
     return rec if isinstance(rec, dict) else None
 
 
 def has_token(server_url: str, store: auth.Store | None = None) -> bool:
     rec = get_record(server_url, store=store)
-    return bool(rec and (rec.get("access_token") or rec.get("refresh_token")))
+    return bool(rec and (_is_fresh(rec) or rec.get("refresh_token")))
+
+
+def _client(meta: dict[str, Any], config: dict[str, str], existing: dict[str, Any] | None,
+            redirect_uri: str, timeout: float) -> dict[str, str]:
+    if config.get("client_id"):
+        client = config
+    elif meta.get("registration_endpoint"):
+        client = register_client(meta["registration_endpoint"], redirect_uri, timeout=timeout)
+    elif (existing and existing.get("client_id") and existing.get("issuer") == meta["issuer"]
+          and existing.get("token_endpoint") == meta["token_endpoint"]):
+        # Never offer credentials from an earlier registration to a newly discovered issuer.
+        client = existing
+    else:
+        raise OAuthError("server does not advertise Dynamic Client Registration; set oauth.client_id in config.json")
+
+    method = client.get("token_endpoint_auth_method")
+    secret = client.get("client_secret")
+    if secret is not None and not isinstance(secret, str):
+        raise OAuthError("invalid client_secret in client registration")
+    if not method:
+        method = "client_secret_post" if secret else "none"
+        supported = meta.get("token_endpoint_auth_methods_supported")
+        if secret and isinstance(supported, list):
+            if "client_secret_basic" in supported:
+                method = "client_secret_basic"
+            elif "client_secret_post" not in supported:
+                raise OAuthError("the authorization server does not support client secret authentication")
+    result = {"client_id": client["client_id"], "token_endpoint_auth_method": method}
+    if secret and method != "none":
+        result["client_secret"] = secret
+    return result
 
 
 def login(server_url: str, *, spec: dict[str, Any] | None = None, store: auth.Store | None = None,
           port: int = 0, scope: str | None = None, open_browser: Callable[[str], Any] | None = None,
           notify: Callable[[str], Any] = print, timeout: float = 300.0,
           http_timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
-    """Run OAuth 2.1 Authorization Code + PKCE S256 login for an HTTP MCP server and save tokens in auth.json."""
-    validate_url(server_url, "server URL")
-    st = store or auth.Store()
+    """Run an explicit browser sign-in. Only the final store update holds the shared auth lock."""
+    if not 0 <= port <= 65535:
+        raise OAuthError("callback port must be between 0 and 65535")
     key = normalize_server_url(server_url)
+    st = store or auth.Store()
+    config = _static_client(spec)
     meta = discover(server_url, timeout=http_timeout)
-
-    static_id, static_secret, static_scope = _static_client(spec)
     verifier = auth.b64url(secrets.token_bytes(32))
     challenge = auth.b64url(hashlib.sha256(verifier.encode("ascii")).digest())
     state = secrets.token_urlsafe(32)
 
-    cb = _LoopbackCallback(state, port=port)
-    try:
-        client_id = static_id
-        client_secret = static_secret
-        auth_method: str | None = None
-        if not client_id:
-            if meta.get("registration_endpoint"):
-                reg = register_client(meta["registration_endpoint"], cb.redirect_uri, timeout=http_timeout)
-                client_id = str(reg["client_id"])
-                client_secret = str(reg["client_secret"]) if reg.get("client_secret") else None
-                auth_method = str(reg["token_endpoint_auth_method"]) if reg.get("token_endpoint_auth_method") else None
-            else:
-                existing = get_record(server_url, store=st)
-                if existing and existing.get("client_id"):
-                    client_id = str(existing["client_id"])
-                    client_secret = str(existing["client_secret"]) if existing.get("client_secret") else None
-                    auth_method = existing.get("token_endpoint_auth_method")
-                else:
-                    raise OAuthError(
-                        "server does not advertise Dynamic Client Registration; set oauth.client_id in config.json"
-                    )
-
-        use_scope = (scope or static_scope or meta.get("scope") or "").strip()
-        params: dict[str, str] = {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": cb.redirect_uri,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "state": state,
+    with contextlib.closing(_LoopbackCallback(state, port=port)) as cb:
+        client = _client(meta, config, get_record(server_url, st), cb.redirect_uri, http_timeout)
+        headers, auth_fields = _token_auth_headers_and_fields(
+            client["client_id"], client.get("client_secret"), client["token_endpoint_auth_method"]
+        )
+        params = {
+            "response_type": "code", "client_id": client["client_id"], "redirect_uri": cb.redirect_uri,
+            "code_challenge": challenge, "code_challenge_method": "S256", "state": state,
+            "resource": meta["resource"],
         }
+        use_scope = (scope or config.get("scope") or meta["scope"]).strip()
         if use_scope:
             params["scope"] = use_scope
-        if meta.get("resource"):
-            params["resource"] = str(meta["resource"])
-
-        sep = "&" if "?" in meta["authorization_endpoint"] else "?"
-        auth_url = f"{meta['authorization_endpoint']}{sep}{urllib.parse.urlencode(params)}"
+        endpoint = meta["authorization_endpoint"]
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(endpoint).query, keep_blank_values=True)
+        if query.keys() & (params.keys() | {"scope", "client_secret", "code_verifier"}):
+            raise OAuthError("authorization endpoint contains conflicting OAuth parameters")
+        sep = "&" if "?" in endpoint else "?"
+        auth_url = f"{endpoint}{sep}{urllib.parse.urlencode(params)}"
         notify(f"Open this URL in your browser to sign in:\n{auth_url}")
         if open_browser is None:
             import webbrowser
             open_browser = webbrowser.open
         open_browser(auth_url)
-
         if not cb.done.wait(timeout):
             raise OAuthError("timed out waiting for the OAuth callback")
         result = cb.result
-    finally:
-        cb.close()
 
+    if ("iss" in result or meta["require_iss"]) and result.get("iss") != meta["issuer"]:
+        raise OAuthError("OAuth callback issuer mismatch")
     if result.get("error"):
-        desc = result.get("error_description")
-        raise OAuthError(f"sign-in was not completed ({result['error']}" + (f": {desc})" if desc else ")"))
-    if not secrets.compare_digest(result.get("state") or "", state):
-        raise OAuthError("OAuth state mismatch")
-
-    headers, auth_fields = _token_auth_headers_and_fields(client_id, client_secret, auth_method)
-    form: dict[str, str] = {
-        "grant_type": "authorization_code",
-        "code": result["code"],
-        "redirect_uri": cb.redirect_uri,
-        "code_verifier": verifier,
-        **auth_fields,
+        raise OAuthError("sign-in was not completed")
+    form = {
+        "grant_type": "authorization_code", "code": result["code"], "redirect_uri": cb.redirect_uri,
+        "code_verifier": verifier, "resource": meta["resource"], **auth_fields,
     }
-    if meta.get("resource"):
-        form["resource"] = str(meta["resource"])
-
     try:
         token = _post_form(meta["token_endpoint"], form, headers=headers, timeout=http_timeout)
     except urllib.error.HTTPError as exc:
-        code = auth.error_code(exc.read().decode("utf-8", "replace"))
-        raise OAuthError(f"token exchange failed (HTTP {exc.code}, {code or 'no error code'})") from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise OAuthError(f"token exchange failed ({exc})") from None
+        exc.close()
+        raise OAuthError(f"token exchange failed (HTTP {exc.code})") from None
+    except (OSError, HTTPException, ValueError, RecursionError):
+        raise OAuthError("token exchange failed") from None
 
-    record: dict[str, Any] = {
-        "url": server_url,
-        "issuer": meta["issuer"],
-        "authorization_endpoint": meta["authorization_endpoint"],
-        "token_endpoint": meta["token_endpoint"],
-        "client_id": client_id,
-    }
-    if client_secret:
-        record["client_secret"] = client_secret
-    if auth_method:
-        record["token_endpoint_auth_method"] = auth_method
-    if meta.get("revocation_endpoint"):
-        record["revocation_endpoint"] = meta["revocation_endpoint"]
-    if meta.get("registration_endpoint"):
-        record["registration_endpoint"] = meta["registration_endpoint"]
-    if meta.get("resource"):
-        record["resource"] = meta["resource"]
+    record = {"url": server_url, **client}
+    for field in ("issuer", "authorization_endpoint", "token_endpoint", "revocation_endpoint",
+                  "registration_endpoint", "resource"):
+        if meta.get(field):
+            record[field] = meta[field]
     _apply_tokens(record, token)
-
-    with st._locked():
-        data = st.load()
-        _load_bucket(data)[key] = record
+    with _locked(st) as (data, bucket):
+        bucket[key] = record
         st.save(data)
     return record
 
@@ -585,90 +560,86 @@ def refresh_access_token(server_url: str, *, spec: dict[str, Any] | None = None,
     """Refresh the stored token for *server_url* under auth.lock. Returns the new access token or None."""
     st = store or auth.Store()
     key = normalize_server_url(server_url)
-    static_id, static_secret, _ = _static_client(spec)
-
-    with st._locked():
-        data = st.load()
-        bucket = _load_bucket(data)
+    with _locked(st) as (data, bucket):
         rec = bucket.get(key)
         if not isinstance(rec, dict):
             return None
-        # Another process may have already refreshed while we waited for the lock.
-        if _is_fresh(rec) and (failed_token is None or rec.get("access_token") != failed_token):
-            return str(rec["access_token"])
-        refresh_tok = rec.get("refresh_token")
-        token_ep = rec.get("token_endpoint")
-        client_id = static_id or rec.get("client_id")
-        client_secret = static_secret or rec.get("client_secret")
-        if not refresh_tok or not token_ep or not client_id:
+        # A concurrent command may already have rotated the refresh token while we waited.
+        if _is_fresh(rec) and rec["access_token"] != failed_token:
+            return rec["access_token"]
+        if not rec.get("refresh_token") or not rec.get("token_endpoint") or not rec.get("client_id"):
             return None
-
-        headers, auth_fields = _token_auth_headers_and_fields(
-            str(client_id), str(client_secret) if client_secret else None, rec.get("token_endpoint_auth_method")
+        config = _static_client(spec)
+        if config.get("client_id", rec["client_id"]) != rec["client_id"]:
+            raise OAuthError("OAuth client ID changed; sign in again with `freehand mcp login`")
+        endpoint = validate_url(rec["token_endpoint"], "token endpoint", server_url=server_url)
+        headers, fields = _token_auth_headers_and_fields(
+            rec["client_id"], config.get("client_secret") or rec.get("client_secret"),
+            rec.get("token_endpoint_auth_method"),
         )
-        form: dict[str, str] = {
-            "grant_type": "refresh_token",
-            "refresh_token": str(refresh_tok),
-            **auth_fields,
+        form = {
+            "grant_type": "refresh_token", "refresh_token": rec["refresh_token"],
+            "resource": rec.get("resource") or server_url, **fields,
         }
-        if rec.get("resource"):
-            form["resource"] = str(rec["resource"])
-
         try:
-            token = _post_form(str(token_ep), form, headers=headers, timeout=timeout)
+            token = _post_form(endpoint, form, headers=headers, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            code = auth.error_code(exc.read().decode("utf-8", "replace"))
-            if code in TERMINAL_REFRESH_ERRORS or (exc.code in (400, 401) and code is None):
-                for k in ("access_token", "refresh_token", "expires_at"):
+            code = _error_code(exc)
+            if exc.code in (400, 401) and code in TERMINAL_REFRESH_ERRORS:
+                for k in ("access_token", "refresh_token", "expires_at", "refresh_at"):
                     rec.pop(k, None)
                 st.save(data)
-            return None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            return None
-
-        try:
-            _apply_tokens(rec, token)
-        except OAuthError:
-            return None
+                return None
+            raise OAuthError(f"token refresh failed (HTTP {exc.code})") from None
+        except (OSError, HTTPException, ValueError, RecursionError):
+            raise OAuthError("token refresh failed") from None
+        _apply_tokens(rec, token)
         st.save(data)
-        return str(rec["access_token"])
+        return rec["access_token"]
+
+
+def access_tokens(server_url: str, *, spec: dict[str, Any] | None = None,
+                  store: auth.Store | None = None, timeout: float = DEFAULT_TIMEOUT_S) -> Iterator[str | None]:
+    """Yield the initial credential, then at most one replacement if the caller got a 401."""
+    rec = get_record(server_url, store=store)
+    if not rec or not (rec.get("access_token") or rec.get("refresh_token")):
+        yield None
+        return
+    failed = None
+    if _is_fresh(rec):
+        failed = rec["access_token"]
+        yield failed
+    if rec.get("refresh_token"):
+        fresh = refresh_access_token(server_url, spec=spec, store=store, failed_token=failed, timeout=timeout)
+        if fresh:
+            yield fresh
 
 
 def get_access_token(server_url: str, *, spec: dict[str, Any] | None = None,
                      store: auth.Store | None = None, timeout: float = DEFAULT_TIMEOUT_S) -> str | None:
-    """Return a usable Bearer access token for *server_url*, refreshing if near expiry, or None."""
-    rec = get_record(server_url, store=store)
-    if not rec:
-        return None
-    if _is_fresh(rec):
-        return str(rec["access_token"])
-    if rec.get("refresh_token"):
-        return refresh_access_token(server_url, spec=spec, store=store, timeout=timeout)
-    return None
+    """Return a usable Bearer token, refreshing near expiry, or None if sign-in is required."""
+    return next(access_tokens(server_url, spec=spec, store=store, timeout=timeout), None)
 
 
 def logout(server_url: str, *, store: auth.Store | None = None, timeout: float = 10.0) -> bool:
-    """Remove stored OAuth tokens for *server_url* (revoking best-effort). Returns whether anything was removed."""
+    """Forget locally even if the server is unavailable for revocation."""
     st = store or auth.Store()
     key = normalize_server_url(server_url)
-    with st._locked():
-        data = st.load()
-        bucket = _load_bucket(data)
+    with _locked(st) as (data, bucket):
         rec = bucket.pop(key, None)
         if not isinstance(rec, dict):
             return False
         st.save(data)
-
-    rev_ep = rec.get("revocation_endpoint")
-    tok = rec.get("refresh_token") or rec.get("access_token")
-    client_id = rec.get("client_id")
-    if rev_ep and tok and client_id:
+    token = rec.get("refresh_token") or rec.get("access_token")
+    if token and rec.get("revocation_endpoint") and rec.get("client_id"):
         try:
-            headers, auth_fields = _token_auth_headers_and_fields(
-                str(client_id), str(rec["client_secret"]) if rec.get("client_secret") else None,
-                rec.get("token_endpoint_auth_method"),
+            endpoint = validate_url(rec["revocation_endpoint"], "revocation endpoint", server_url=server_url)
+            headers, fields = _token_auth_headers_and_fields(
+                rec["client_id"], rec.get("client_secret"), rec.get("token_endpoint_auth_method")
             )
-            _post_form(str(rev_ep), {"token": str(tok), **auth_fields}, headers=headers, timeout=timeout)
-        except Exception:  # noqa: BLE001
+            _post_form(endpoint, {"token": token, **fields}, headers=headers, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+        except (OAuthError, OSError, HTTPException, ValueError, RecursionError):
             pass
     return True
