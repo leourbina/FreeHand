@@ -1,403 +1,361 @@
-"""Per-session file inbox (<session>/inbox.jsonl + <session>/inbox.ack.jsonl).
-
-External tools can append JSONL messages to <session>/inbox.jsonl using lock-free O_APPEND:
-    {"id": "<non-empty str>", "text": "<non-empty str>", "from": "<optional str>", "at": "<optional iso>"}
-
-Freehand reads inbox.jsonl in place from a persisted byte offset (advancing only past complete newline-terminated
-lines so concurrent O_APPEND writers never lose data), records consumed IDs in inbox.ack.jsonl only after handoff
-succeeds, strips terminal escape sequences and unsafe control characters, and never executes anything from the file.
-Standard library only.
-"""
+"""One append-only JSONL inbox per session. Writers never need to take the readers' lock."""
 from __future__ import annotations
 
 import contextlib
 import json
 import os
 import re
+import stat
+import tempfile
 import threading
 import time
 import uuid
+import weakref
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, BinaryIO
 
 try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
-INBOX_FILE = "inbox.jsonl"
-ACK_FILE = "inbox.ack.jsonl"
-OFFSET_FILE = ".inbox.offset"
-LOCK_FILE = ".inbox.lock"
 MAX_LINE_BYTES = 256 * 1024
-POLL_INTERVAL_S = 0.25
+Cursor = tuple[int, int]  # inode, byte offset after the last complete line
+_LOCKS: weakref.WeakValueDictionary[Path, threading.Lock] = weakref.WeakValueDictionary()
+_GUARD = threading.Lock()
+_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
-_O_BINARY = getattr(os, "O_BINARY", 0)
-_ANSI_RE = re.compile(
-    r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[()][A-Z0-9]"
-    r"|\x1b[@-Z\\-_]"
+# Exclude C1 introducers from the string bodies so malformed, repeated starts cannot rescan the whole line.
+_ESCAPES = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x80-\x9f]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x80-\x9f]*(?:\x1b\\|\x9c)|\x1b[ -/]*[0-~]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
 )
-_CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_CTRL_TEXT_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-
-_INPROC_LOCKS_GUARD = threading.Lock()
-_INPROC_LOCKS: dict[Path, threading.Lock] = {}
-
-Cursor = tuple[int, int]  # (inode, byte_offset)
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
-def inbox_path(session_dir: Path) -> Path:
-    return session_dir / INBOX_FILE
+def inbox_path(d: Path) -> Path:
+    return d / "inbox.jsonl"
 
 
-def ack_path(session_dir: Path) -> Path:
-    return session_dir / ACK_FILE
+def ack_path(d: Path) -> Path:
+    return d / "inbox.ack.jsonl"
 
 
-def offset_path(session_dir: Path) -> Path:
-    return session_dir / OFFSET_FILE
+def offset_path(d: Path) -> Path:
+    return d / ".inbox.offset"
 
 
-def lock_path(session_dir: Path) -> Path:
-    return session_dir / LOCK_FILE
-
-
-def _thread_lock_for(session_dir: Path) -> threading.Lock:
-    key = session_dir.resolve()
-    with _INPROC_LOCKS_GUARD:
-        lock = _INPROC_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _INPROC_LOCKS[key] = lock
-        return lock
+def _file(path: Path, mode: str = "rb") -> BinaryIO:
+    """A FIFO must not hang the turn, nor may an ack append to the target of a link."""
+    writing = mode == "ab"
+    if path.is_symlink():
+        raise OSError("inbox path is a symbolic link")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND if writing else os.O_RDONLY
+    fd = os.open(path, flags | _FLAGS, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (writing and info.st_nlink != 1):
+            raise OSError("expected a regular inbox file")
+        return os.fdopen(fd, mode, buffering=0 if writing else -1)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @contextlib.contextmanager
-def _inbox_lock(session_dir: Path) -> Iterator[None]:
-    """Serialize inbox offset/ack updates across threads and processes (with threading.Lock fallback on Windows)."""
-    session_dir.mkdir(parents=True, exist_ok=True)
-    tlock = _thread_lock_for(session_dir)
-    with tlock:
-        if fcntl is None:
-            yield
-            return
-        with open(lock_path(session_dir), "a+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def _sanitize_from(value: str) -> str:
-    cleaned = _CTRL_ALL_RE.sub("", _ANSI_RE.sub("", value))
-    return cleaned.strip()
-
-
-def _sanitize_text(value: str) -> str:
-    normalized = value.replace("\r\n", "\n").replace("\r", "")
-    return _CTRL_TEXT_RE.sub("", _ANSI_RE.sub("", normalized))
-
-
-def _iter_bounded_lines(f: Any, max_bytes: int = MAX_LINE_BYTES) -> Iterator[bytes]:
-    """Yield lines up to *max_bytes* bytes, skipping oversized lines without buffering unbounded data."""
-    while True:
-        chunk = f.readline(max_bytes + 1)
-        if not chunk:
-            break
-        if len(chunk) > max_bytes:
-            while chunk and not chunk.endswith(b"\n"):
-                chunk = f.readline(max_bytes + 1)
-            continue
-        yield chunk
-
-
-def parse_line(raw: bytes) -> dict[str, Any] | None:
-    """Parse one JSONL inbox line, returning None for oversized, malformed, or incomplete records."""
-    if not raw or len(raw) > MAX_LINE_BYTES:
-        return None
-    stripped = raw.strip()
-    if not stripped:
-        return None
+def _inbox_lock(d: Path) -> Iterator[None]:
+    """Never wait here: a turn can own session.lock while an idle reader is about to submit."""
+    with _GUARD:
+        lock = _LOCKS.setdefault(d.resolve(), threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise BlockingIOError
     try:
-        obj = json.loads(stripped.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        if fcntl is not None:
+            with _file(d / ".inbox.lock", "ab") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield
+        elif os.name == "nt":
+            import msvcrt
+            with _file(d / ".inbox.lock", "ab") as f:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                yield  # closing the file releases the byte-range lock
+        else:
+            yield
+    finally:
+        lock.release()
+
+
+def _lines(f: BinaryIO, limit: int) -> Iterator[bytes]:
+    """Read only the bytes present on entry. Yield an empty record for a complete oversized line."""
+    end = os.fstat(f.fileno()).st_size
+    while f.tell() < end:
+        line = f.readline(min(limit + 1, end - f.tell()))
+        oversized = len(line) > limit
+        while oversized and line and not line.endswith(b"\n") and f.tell() < end:
+            line = f.readline(min(limit + 1, end - f.tell()))
+        if not line.endswith(b"\n"):
+            return
+        yield b"" if oversized else line
+
+
+def _object(raw: bytes) -> dict[str, Any]:
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def parse_line(raw: bytes) -> dict[str, str] | None:
+    if len(raw) > MAX_LINE_BYTES or not raw.endswith(b"\n"):
         return None
-    if not isinstance(obj, dict):
+    obj = _object(raw)
+    ident, text = obj.get("id"), obj.get("text")
+    if not isinstance(ident, str) or not ident.strip() or _UNSAFE.search(ident):
         return None
-    msg_id = obj.get("id")
-    raw_text = obj.get("text")
-    if not isinstance(msg_id, str) or not msg_id.strip():
+    if not isinstance(text, str) or _SURROGATE.search(text):
         return None
-    if not isinstance(raw_text, str):
-        return None
-    text = _sanitize_text(raw_text)
+    text = _ESCAPES.sub("", text)
     if not text.strip():
         return None
-    msg: dict[str, Any] = {"id": msg_id, "text": text}
-    raw_sender = obj.get("from")
-    if isinstance(raw_sender, str):
-        sender = _sanitize_from(raw_sender)
-        if sender:
-            msg["from"] = sender
-    raw_at = obj.get("at")
-    if isinstance(raw_at, str) and raw_at.strip():
-        msg["at"] = _sanitize_from(raw_at)
+    msg = {"id": ident, "text": text}
+    for key in ("from", "at"):
+        value = obj.get(key)
+        if isinstance(value, str):
+            value = _UNSAFE.sub("", _ESCAPES.sub("", value)).strip()
+            if value:
+                msg[key] = value
     return msg
 
 
-def read_acks(session_dir: Path) -> set[str]:
-    """Return all message IDs previously recorded in <session>/inbox.ack.jsonl."""
-    acked: set[str] = set()
+def format_message(msg: dict[str, str]) -> str:
+    return f"[inbox from {msg['from']}] {msg['text']}" if msg.get("from") else msg["text"]
+
+
+def read_acks(d: Path, candidates: set[str] | None = None) -> set[str]:
+    """When checking a batch, memory use should not grow with the lifetime of the session."""
+    found = set()
     try:
-        with open(ack_path(session_dir), "rb") as f:
-            for raw in _iter_bounded_lines(f):
-                stripped = raw.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    continue
-                if isinstance(obj, dict) and isinstance(obj.get("id"), str) and obj["id"]:
-                    acked.add(obj["id"])
-    except OSError:
+        with _file(ack_path(d)) as f:
+            # Even a record almost entirely made of its ID gains a timestamp on acknowledgement.
+            for raw in _lines(f, MAX_LINE_BYTES + 64):
+                key = _object(raw).get("id")
+                if isinstance(key, str) and (candidates is None or key in candidates):
+                    found.add(key)
+    except FileNotFoundError:
         pass
-    return acked
+    return found
 
 
-def _read_cursor(session_dir: Path) -> Cursor | None:
+def _offset(d: Path, info: os.stat_result) -> int:
     try:
-        data = json.loads(offset_path(session_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with _file(offset_path(d)) as f:
+            saved = _object(f.read(256))
+    except FileNotFoundError:
+        return 0
+    off = saved.get("offset")
+    if saved.get("ino") == info.st_ino and type(off) is int and 0 <= off <= info.st_size:
+        return off
+    return 0
+
+
+def _save_offset(d: Path, cursor: Cursor) -> None:
+    fd, name = tempfile.mkstemp(dir=d, prefix=".inbox.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"ino": cursor[0], "offset": cursor[1]}, f)
+        os.replace(name, offset_path(d))
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _unread(d: Path) -> tuple[int, int, int] | None:
+    try:
+        info = inbox_path(d).lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            start = _offset(d, info)
+            if start < info.st_size:
+                return info.st_ino, start, info.st_size
+    except OSError:
         return None
-    if not isinstance(data, dict):
-        return None
-    ino, off = data.get("ino"), data.get("offset")
-    if isinstance(ino, int) and isinstance(off, int) and off >= 0:
-        return (ino, off)
     return None
 
 
-def _write_cursor(session_dir: Path, cursor: Cursor) -> None:
-    path = offset_path(session_dir)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps({"ino": cursor[0], "offset": cursor[1]}) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def has_pending_file(d: Path) -> bool:
+    return _unread(d) is not None
+
+
+def read_pending(d: Path) -> tuple[list[dict[str, str]], Cursor | None]:
+    """Called under the reader lock. Never move the cursor beyond an unfinished write or unaccepted text."""
+    if not has_pending_file(d):
+        return [], None
+    with _file(inbox_path(d)) as f:
+        info = os.fstat(f.fileno())
+        start = _offset(d, info)
+        if start:
+            f.seek(start - 1)
+            if f.read(1) != b"\n":                # a damaged or stale cursor cannot split a record
+                start = 0
+                f.seek(0)
+        offset = start
+        batch: dict[str, dict[str, str]] = {}
+        size = 0
+        for line in _lines(f, MAX_LINE_BYTES):
+            msg = parse_line(line)
+            if msg and msg["id"] not in batch:
+                if size + len(line) > MAX_LINE_BYTES:
+                    break  # bound a batch even when writers outpace the model
+                size += len(line)
+                batch[msg["id"]] = msg
+            offset = f.tell()
+    cursor = (info.st_ino, offset)
+    if batch:
+        for key in read_acks(d, set(batch)):
+            del batch[key]
+        if batch:
+            return list(batch.values()), cursor
+    if offset != start:
+        _save_offset(d, cursor)
+    return [], None
 
 
 def _append_bytes(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BINARY, 0o644)
+    with _file(path, "ab") as f:
+        # A writer gets one O_APPEND write per record. Do not retry a short write after another writer's line.
+        if f.write(data) != len(data):
+            raise OSError("incomplete append to inbox")
+
+
+def ack(d: Path, ids: list[str], *, cursor: Cursor | None = None) -> None:
+    """A crash between these writes re-reads the lines, but the recorded IDs suppress redelivery."""
+    path = ack_path(d)
+    prefix = b""
     try:
-        view = memoryview(data)
-        written = 0
-        while written < len(data):
-            written += os.write(fd, view[written:])
-    finally:
-        os.close(fd)
+        with _file(path) as f:
+            if os.fstat(f.fileno()).st_size:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = b"\n"  # isolate an interrupted receipt from the next complete one
+    except FileNotFoundError:
+        pass
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload = "".join(json.dumps({"id": key, "at": now}, ensure_ascii=False) + "\n" for key in ids)
+    _append_bytes(path, prefix + payload.encode("utf-8"))
+    if cursor is not None:
+        with contextlib.suppress(OSError):  # the receipts are durable even if the offset needs rebuilding
+            _save_offset(d, cursor)
 
 
-def has_pending_file(session_dir: Path) -> bool:
-    """Fast, lock-free check for whether inbox.jsonl has unread bytes beyond the persisted offset."""
-    try:
-        st = inbox_path(session_dir).stat()
-    except OSError:
-        return False
-    if st.st_size == 0:
-        return False
-    saved = _read_cursor(session_dir)
-    if saved is not None and saved[0] == st.st_ino and st.st_size <= saved[1]:
-        return False
-    return True
-
-
-def read_pending(session_dir: Path) -> tuple[list[dict[str, Any]], Cursor | None]:
-    """Read valid, unacknowledged complete lines from <session>/inbox.jsonl without acknowledging them yet.
-
-    Returns (messages, cursor). Callers must pass *cursor* to ack() after handoff succeeds.
-    If only malformed, oversized, or duplicate lines were present, the offset is advanced immediately so
-    watchers do not spin.
-    """
-    if not has_pending_file(session_dir):
-        return [], None
-    with _inbox_lock(session_dir):
-        src = inbox_path(session_dir)
-        try:
-            with open(src, "rb") as f:
-                st = os.fstat(f.fileno())
-                saved = _read_cursor(session_dir)
-                start_offset = saved[1] if (saved is not None and saved[0] == st.st_ino and saved[1] <= st.st_size) else 0
-                if st.st_size <= start_offset:
-                    return [], None
-                f.seek(start_offset)
-                acked = read_acks(session_dir)
-                messages: list[dict[str, Any]] = []
-                new_offset = start_offset
-
-                while True:
-                    chunk = f.readline(MAX_LINE_BYTES + 1)
-                    if not chunk:
-                        break
-                    if len(chunk) > MAX_LINE_BYTES:
-                        # Skip oversized line without buffering unbounded data; only advance once \n arrives.
-                        while chunk and not chunk.endswith(b"\n"):
-                            chunk = f.readline(MAX_LINE_BYTES + 1)
-                        if chunk.endswith(b"\n"):
-                            new_offset = f.tell()
-                        else:
-                            break
-                        continue
-                    if not chunk.endswith(b"\n"):
-                        # Partial write in progress: stop without advancing past this line.
-                        break
-                    new_offset = f.tell()
-                    msg = parse_line(chunk)
-                    if msg is None or msg["id"] in acked:
-                        continue
-                    acked.add(msg["id"])
-                    messages.append(msg)
-        except OSError:
-            return [], None
-
-        if new_offset == start_offset:
-            return [], None
-        cursor: Cursor = (st.st_ino, new_offset)
-        if not messages:
-            try:
-                _write_cursor(session_dir, cursor)
-            except OSError:
-                pass
-            return [], None
-        return messages, cursor
-
-
-def ack(session_dir: Path, ids: list[str], *, cursor: Cursor | None = None) -> None:
-    """Append consumed message IDs to <session>/inbox.ack.jsonl and advance the persisted offset."""
-    if not ids and cursor is None:
-        return
-    with _inbox_lock(session_dir):
-        if ids:
-            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            payload = b"".join(
-                (json.dumps({"id": msg_id, "at": now_iso}, ensure_ascii=False) + "\n").encode("utf-8")
-                for msg_id in ids
-            )
-            _append_bytes(ack_path(session_dir), payload)
-        if cursor is not None:
-            saved = _read_cursor(session_dir)
-            if saved is None or saved[0] != cursor[0] or cursor[1] > saved[1]:
-                _write_cursor(session_dir, cursor)
-
-
-def drain(session_dir: Path) -> list[dict[str, Any]]:
-    """Read and immediately acknowledge all pending valid messages from <session>/inbox.jsonl."""
-    messages, cursor = read_pending(session_dir)
-    if messages:
-        ack(session_dir, [m["id"] for m in messages], cursor=cursor)
-    return messages
-
-
-def append(session_dir: Path, text: str, *, msg_id: str | None = None, sender: str | None = None,
-           at: str | None = None) -> dict[str, Any]:
-    """Append one message to <session>/inbox.jsonl using O_APPEND."""
-    record: dict[str, Any] = {
-        "id": msg_id or uuid.uuid4().hex,
-        "text": text,
-    }
+def append(d: Path, text: str, *, msg_id: str | None = None, sender: str | None = None,
+           at: str | None = None) -> dict[str, str]:
+    stamp = at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    record = {"id": msg_id or uuid.uuid4().hex, "text": text, "at": stamp}
     if sender:
         record["from"] = sender
-    record["at"] = at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     if len(line) > MAX_LINE_BYTES:
         raise ValueError(f"inbox message exceeds {MAX_LINE_BYTES} bytes")
-    session_dir.mkdir(parents=True, exist_ok=True)
-    _append_bytes(inbox_path(session_dir), line)
+    _append_bytes(inbox_path(d), line)
     return record
 
 
-def format_message(msg: dict[str, Any]) -> str:
-    """Render an inbox message for delivery to the agent, including optional sender label."""
-    text = str(msg["text"])
-    sender = msg.get("from")
-    return f"[inbox from {sender}] {text}" if sender else text
+class Inbox:
+    """A single reader for both idle wake-ups and the agent's between-step checks."""
 
+    def __init__(self, directory: Path) -> None:
+        self.dir = directory
+        self._claim = contextlib.ExitStack()
+        self._pending: tuple[list[str], Cursor] | None = None
+        self._retry: list[str] = []
+        self._scanned: tuple[int, int, int] | None = None
+        self.on_accept: Callable[[], None] | None = None
 
-class InboxWatcher:
-    """Background watcher that wakes an idle session when valid messages appear in <session>/inbox.jsonl."""
+    def _read(self, cfg: dict[str, Any]) -> list[dict[str, str]]:
+        unread = _unread(self.dir)
+        if self.pending or unread is None or unread == self._scanned:
+            return []
+        from freehand import session
+        if not session.inbox_enabled(session_cfg=cfg):
+            return []
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(_inbox_lock(self.dir))
+                if self._retry:
+                    ack(self.dir, self._retry)
+                    self._retry = []
+                messages, cursor = read_pending(self.dir)
+                self._scanned = None if messages else unread  # don't keep scanning an unfinished line on every poll
+                if cursor is not None:
+                    # An idle turn is started on a worker thread. Keep other readers out until submit saves it.
+                    self._claim = stack.pop_all()
+                    self._pending = ([msg["id"] for msg in messages], cursor)
+                return messages
+        except OSError:
+            return []
 
-    def __init__(
-        self,
-        session_dir: Path,
-        on_messages: Callable[..., Any],
-        *,
-        is_idle: Callable[[], bool] = lambda: True,
-        poll_interval: float = POLL_INTERVAL_S,
-        name: str = "freehand-inbox",
-        manual_ack: bool = False,
-    ) -> None:
-        self.session_dir = session_dir
-        self._on_messages = on_messages
-        self._is_idle = is_idle
-        self.poll_interval = poll_interval
-        self._name = name
-        self._manual_ack = manual_ack
-        self._stop = threading.Event()
-        self._wakeup = threading.Event()
-        self._thread: threading.Thread | None = None
+    @property
+    def pending(self) -> bool:
+        return self._pending is not None
 
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+    def release(self) -> None:
+        """A rejected or cancelled start leaves every line pending."""
+        self._pending = None
+        self.on_accept = None
+        self._claim.close()
+
+    def accepted(self) -> None:
+        if self._pending is None:
             return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
-        self._thread.start()
+        ids, cursor = self._pending
+        on_accept = self.on_accept
+        try:
+            ack(self.dir, ids, cursor=cursor)
+        except OSError:
+            # A full disk must not start a fresh turn every time the watcher wakes.
+            self._retry = ids
+        finally:
+            self.release()
+        if on_accept:
+            on_accept()
 
-    def poke(self) -> None:
-        """Trigger an immediate check without waiting for poll_interval."""
-        self._wakeup.set()
-
-    def stop(self, timeout: float = 2.0) -> None:
-        self._stop.set()
-        self._wakeup.set()
-        t = self._thread
-        if t is not None and t.is_alive() and t is not threading.current_thread() and timeout > 0:
-            t.join(timeout)
-
-    def is_alive(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
-
-    def check_once(self) -> bool:
-        if self._stop.is_set() or not has_pending_file(self.session_dir):
+    def wake(self, cfg: dict[str, Any], start: Callable[[str], Any]) -> bool:
+        """Called only while holding the interface's idle-to-busy lock."""
+        messages = self._read(cfg)
+        if not messages:
             return False
-        if not self._is_idle():
-            return False
-        msgs, cursor = read_pending(self.session_dir)
-        if not msgs or self._stop.is_set():
-            return False
-        ids = [m["id"] for m in msgs]
-        confirmed = [False]
-
-        def confirm() -> None:
-            if not confirmed[0]:
-                confirmed[0] = True
-                ack(self.session_dir, ids, cursor=cursor)
-
-        if self._manual_ack:
-            delivered = self._on_messages(msgs, confirm)
-            return bool(delivered and confirmed[0])
-        delivered = self._on_messages(msgs)
-        if delivered is False:
-            return False
-        confirm()
+        try:
+            if start("\n\n".join(format_message(m) for m in messages)) is False:
+                self.release()
+                return False
+        except BaseException:
+            self.release()
+            raise
         return True
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self.check_once()
-            except Exception:  # noqa: BLE001  (an inbox delivery error must not kill the watcher)
-                pass
-            self._wakeup.wait(self.poll_interval)
-            self._wakeup.clear()
+    def deliver(self, agent: Any) -> None:
+        messages = self._read(agent.cfg)
+        if not messages:
+            return
+        try:
+            for msg in messages:
+                text = format_message(msg)
+                agent.items.append(agent.provider.user([{"type": "input_text", "text": text}]))
+                agent.journal("user", text=text, queued=True, images=0, inbox_id=msg["id"],
+                              **({"from": msg["from"]} if msg.get("from") else {}))
+                agent.observe("delivered", text=text, images=[], source="inbox", inbox_id=msg["id"])
+            agent.save_transcript()
+            self.accepted()
+        finally:
+            self.release()
+
+
+def drain(d: Path) -> list[dict[str, str]]:
+    """Consume pending records synchronously, for readers that need no asynchronous handoff."""
+    reader = Inbox(d)
+    messages = reader._read({})
+    reader.accepted()
+    return messages

@@ -580,14 +580,14 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 _PROC_START_CACHE: tuple[int, str | None] | None = None
 
 
-def inbox_enabled(settings: dict[str, Any] | None = None, *, session_cfg: dict[str, Any] | None = None) -> bool:
-    """Whether per-session file inbox watching and draining are enabled (disabled if either global or session config is false)."""
-    data = load_settings() if settings is None else settings
-    if data.get("session_inbox", True) is False:
+def inbox_enabled(*, session_cfg: dict[str, Any]) -> bool:
+    """Either the session or the person can turn delivery off."""
+    if session_cfg.get("session_inbox", True) is not True:
         return False
-    if session_cfg is not None and session_cfg.get("session_inbox", True) is False:
+    try:
+        return read_settings().get("session_inbox", True) is True
+    except (SettingsError, RecursionError):
         return False
-    return True
 
 
 def _parse_proc_stat_start(raw: str) -> str | None:
@@ -596,7 +596,7 @@ def _parse_proc_stat_start(raw: str) -> str | None:
     if end < 0:
         return None
     fields = raw[end + 1:].split()
-    return fields[19] if len(fields) > 19 else None
+    return fields[19] if len(fields) > 19 and fields[19].isdecimal() else None
 
 
 def process_start(pid: int | None = None) -> str | None:
@@ -615,37 +615,57 @@ def process_start(pid: int | None = None) -> str | None:
             result = None
     elif sys.platform == "darwin" or "bsd" in sys.platform:
         try:
-            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(target)],
-                                 capture_output=True, text=True, timeout=5)
+            out = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(target)], env={"LC_ALL": "C"},
+                                 capture_output=True, text=True, timeout=5, check=False)
             if out.returncode == 0:
                 stripped = out.stdout.strip()
                 result = stripped or None
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             result = None
     if target == self_pid:
         _PROC_START_CACHE = (self_pid, result)
     return result
 
 
-def attach(d: Path) -> None:
-    """Record this process's identity (pid, proc_start) and inbox status in <session>/session.json."""
+def locked_elsewhere(d: Path) -> bool:
+    """Probe only when needed: even a brief shared lock can keep a turn from starting elsewhere."""
+    if fcntl is None:
+        return False
+    try:
+        with (d / ".state" / "session.lock").open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def attach(d: Path, *, allow_inbox: bool = True) -> bool:
+    """Advertise this attachment without taking ownership away from another process's running turn."""
     path = d / "session.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if not isinstance(data, dict):
-        return
-    data["pid"] = os.getpid()
-    data["proc_start"] = process_start()
-    if inbox_enabled():
-        data["inbox"] = 1
-    else:
-        data.pop("inbox", None)
+        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        cfg = None
+    enabled = allow_inbox and isinstance(cfg, dict) and inbox_enabled(session_cfg=cfg)
     try:
-        _atomic_write_json(path, data)
-    except OSError:
+        with contextlib.ExitStack() as stack:
+            if fcntl and (d / ".state").is_dir():
+                lock = stack.enter_context((d / ".state" / "session.lock").open("a+"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                updated = {**data, "pid": os.getpid(), "proc_start": process_start()}
+                if enabled:
+                    updated["inbox"] = 1
+                else:
+                    updated.pop("inbox", None)
+                if data != updated:
+                    _atomic_write_json(path, updated)
+    except (OSError, ValueError, RecursionError):
         pass
+    return enabled
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
@@ -673,12 +693,12 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     info: dict[str, Any] = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
                             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive,
                             "pid": os.getpid(), "proc_start": process_start()}
-    if inbox_enabled():
+    if inbox_enabled(session_cfg=config):
         info["inbox"] = 1
     if worktree and project:
         info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
                                                                  for k in ("branch", "base")})
-    (d / "session.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
+    _atomic_write_json(d / "session.json", info)
     return d
 
 
@@ -790,6 +810,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
+    attach(new)                                     # the copied session can have its own inbox opt-out
     for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
@@ -1164,7 +1185,6 @@ def own_command() -> str:
     bundled CLI is the program itself, not a Python that takes `-m`."""
     import shlex
     import shutil
-    import sys
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"

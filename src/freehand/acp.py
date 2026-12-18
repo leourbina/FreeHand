@@ -339,7 +339,8 @@ class Server:
             directory = session.create(cwd, interactive=True, overrides=self.overrides)
         broker = acp_mcp.Broker(directory, specs)
         try:
-            ctl = control.Controller(directory, cwd)
+            # The ACP client owns prompt boundaries and installs its MCP context after opening the controller.
+            ctl = control.Controller(directory, cwd, allow_inbox=False)
             if ctl.locked_elsewhere():
                 ctl.closed = True
                 raise RpcError(-32000, "Session is running in another Freehand process.")

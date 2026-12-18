@@ -67,12 +67,10 @@ except ImportError:                    # run as a script (container mode): its o
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import imagefiles as _images  # noqa: E402
-try:
+if "freehand" in sys.modules and __name__ != "__main__":
     from freehand import inbox as _inbox
-    from freehand import session as _session
-except ImportError:
+else:                                  # never search a benchmark container's path for a parent package
     _inbox = None  # type: ignore[assignment]
-    _session = None  # type: ignore[assignment]
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -211,7 +209,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_summary": None,
     "service_tier": None,
     "progress_updates": False,
-    "session_inbox": True,
     "max_output_tokens": None,
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
@@ -251,7 +248,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
-        "session_inbox": "drain <session>/inbox.jsonl for external messages and wake idle sessions; false disables it",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
@@ -762,6 +758,7 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
+        self.file_inbox = _inbox.Inbox(root) if _inbox is not None else None
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
@@ -1791,6 +1788,8 @@ class Agent:
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
+                if self.file_inbox is not None:
+                    self.file_inbox.accepted()
                 status, summary = self.run_turn(interactive=True)
             except (Cancelled, KeyboardInterrupt):
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
@@ -1815,13 +1814,6 @@ class Agent:
         self._cancel.clear()
         self.save_transcript()
         self.save_meta()
-
-    def _inbox_enabled(self) -> bool:
-        if _inbox is None or self.cfg.get("session_inbox", True) is False:
-            return False
-        if _session is not None and not _session.inbox_enabled(session_cfg=self.cfg):
-            return False
-        return True
 
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
@@ -1850,22 +1842,8 @@ class Agent:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
-            if self._inbox_enabled():
-                try:
-                    msgs, cursor = _inbox.read_pending(self.h)
-                except OSError:
-                    msgs, cursor = [], None
-                if msgs:
-                    for msg in msgs:
-                        text = _inbox.format_message(msg)
-                        self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
-                        self.journal("user", text=text, queued=True, images=0, inbox_id=msg["id"],
-                                     **({"from": msg["from"]} if msg.get("from") else {}))
-                        self.observe("delivered", text=text, images=[], source="inbox", inbox_id=msg["id"])
-                    try:
-                        _inbox.ack(self.h, [m["id"] for m in msgs], cursor=cursor)
-                    except OSError:
-                        pass
+            if self.file_inbox is not None:
+                self.file_inbox.deliver(self)
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()

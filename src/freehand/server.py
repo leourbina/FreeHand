@@ -666,19 +666,18 @@ class Hub:
     def remove(self, sid: str) -> None:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
         c = self.controller(sid)
-        c.idle()
-        if c.locked_elsewhere():
-            raise ApiError(409, "This session is working in another process. Stop it before deleting it.")
-        owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
-        if any(t.process.poll() is None for t in owned):
-            raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
+        with c.lock:
+            c.idle()
+            if c.locked_elsewhere():
+                raise ApiError(409, "This session is working in another process. Stop it before deleting it.")
+            owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
+            if any(t.process.poll() is None for t in owned):
+                raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
+            c.closed = True                              # an idle inbox cannot start a turn during the move
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.closed = True
         c.suggestions.cancel()
-        with self.lock:
-            self.controllers.pop(sid, None)
         trash = auth.home() / "trash"
         trash.mkdir(parents=True, exist_ok=True)
         target = trash / sid
@@ -687,6 +686,8 @@ class Hub:
         # Write the timestamp before the session becomes visible to gc.
         (c.dir / session.TRASHED_AT).touch()
         shutil.move(str(c.dir), str(target))
+        with self.lock:
+            self.controllers.pop(sid, None)
 
     def files(self, cwd: Path, q: str) -> list[str]:
         """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""

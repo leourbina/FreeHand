@@ -377,24 +377,40 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | what happens when a turn longer than 30 seconds ends |
 | `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
-| `session_inbox` | `true`, `false` | `true` | drain `<session>/inbox.jsonl` for external messages and wake idle sessions; `false` turns watching off and omits `"inbox": 1` from `session.json` |
+| `session_inbox` | `true`, `false` | `true` | accept messages from the session's `inbox.jsonl` |
 
 ### Per-session inbox and process identity
 
-Each session directory records `"pid"`, `"proc_start"` (a process start identifier used to detect PID reuse) and,
-unless `session_inbox` is `false`, `"inbox": 1` in `session.json` when created or attached.
-
-External tools can deliver text messages to a running session by appending one JSON object per line (up to 256 KiB)
-to `<session>/inbox.jsonl`:
+A local tool can send a message by appending one UTF-8 JSON object and a newline to
+`$FREEHAND_SESSION/inbox.jsonl`. Use a unique `id` per message and reuse it for retries.
 
 ```json
-{"id": "msg-1", "text": "Tests finished", "from": "ci", "at": "2026-12-05T16:00:00Z"}
+{"id": "build-42", "text": "Tests finished", "from": "ci", "at": "2026-12-05T16:00:00Z"}
 ```
 
-`id` and `text` must be non-empty strings; `from` and `at` are optional. Malformed or oversized lines are skipped, and
-nothing in the file is executed. Freehand drains pending lines at each mid-turn step and wakes idle terminal, web and
-desktop sessions when valid messages arrive. Consumed IDs are appended to `<session>/inbox.ack.jsonl` (`{"id", "at"}`)
-so retries are ignored and never double-deliver.
+Write the whole line in one append (`O_APPEND`) on a local filesystem. Leave the file in place. The limit is
+256 KiB **including the newline**. `id` and `text` must be nonblank strings. IDs cannot contain control characters.
+`from` and `at` are optional. Freehand skips malformed and oversized records and waits for the newline on a partial
+write. It strips terminal controls, keeps tabs and line breaks in the text, and displays a sender as
+`[inbox from ci] Tests finished`.
+
+**Trust anyone who can write this file as you would someone typing into the session.** Freehand passes the text
+to the model without running shell or slash commands or expanding attachments. The model can still act on the
+message, run tools with your permissions and incur costs. Set `"session_inbox": false` in your settings or in
+the session's `config.json` to disable delivery. Reopen the session after changing its settings.
+
+A running turn reads up to 256 KiB of messages before each model step. An idle terminal, web or desktop
+session starts a turn for waiting text and leaves your draft alone. Headless CLI runs only read while running.
+ACP sessions and the standalone benchmark runtime do not watch the file.
+
+After saving the message in the transcript, Freehand appends its `id` and a UTC `at` timestamp to
+`inbox.ack.jsonl`. This receipt confirms handoff, even if the model later fails to reply. Already recorded IDs
+are skipped. A crash between saving the message and recording the receipt can cause redelivery.
+
+When Freehand creates or attaches to a session it records `pid`, `proc_start` and, when enabled, `"inbox": 1` in
+`session.json`. This records the last attachment. Check that the process is still alive and compare `proc_start`
+to detect PID reuse. It is field 22 of Linux `/proc/<pid>/stat`, the trimmed output of `LC_ALL=C ps -o lstart= -p <pid>`
+on macOS and BSD, or `null` when unavailable.
 
 ## A session's own `config.json`
 
@@ -413,7 +429,7 @@ numbers and usage totals remain cumulative. `max_cost_usd` still limits the tota
 | Variable | Meaning |
 |---|---|
 | `FREEHAND_HOME` | where all of the above lives, instead of `~/.freehand` |
-| `FREEHAND_SESSION` | path to the current session directory (set in `bash` tool subprocesses, and used by the standalone runtime) |
+| `FREEHAND_SESSION` | current session directory in `bash` tool subprocesses and the standalone runtime |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | API keys; any other name can be set with `api_key_env` |
 | `VISUAL`, `EDITOR` | the editor `/context` and Ctrl-G open |
 | `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the GitHub source, such as a local checkout |

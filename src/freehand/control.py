@@ -25,11 +25,6 @@ from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
-try:
-    import fcntl
-except ImportError:  # Windows: no session lock to look at, and so no turn of another process to follow
-    fcntl = None  # type: ignore[assignment]
-
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
@@ -195,7 +190,7 @@ said_item = ui.said_item
 
 
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, allow_inbox: bool = True) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -203,7 +198,8 @@ class Controller:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
-        session.attach(session_dir)
+        if not session.attach(session_dir, allow_inbox=allow_inbox):
+            self.agent.file_inbox = None
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
@@ -235,7 +231,6 @@ class Controller:
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
         self._stop = threading.Event()
-        self._inbox_watcher: inbox.InboxWatcher | None = None
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
@@ -245,12 +240,8 @@ class Controller:
             marker = {}
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
                                 and marker.get("outcome") in ("replied", "done") else None)
-        threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
-        if session.inbox_enabled(session_cfg=self.agent.cfg):
-            self._inbox_watcher = inbox.InboxWatcher(
-                self.dir, self._on_inbox, is_idle=self._inbox_idle, manual_ack=True
-            )
-            self._inbox_watcher.start()
+        self._watcher = threading.Thread(target=self.watch, name="freehand-watch", daemon=True)
+        self._watcher.start()
 
     @property
     def closed(self) -> bool:
@@ -258,34 +249,28 @@ class Controller:
 
     @closed.setter
     def closed(self, value: bool) -> None:
-        if value:
-            self._stop.set()
-            if self._inbox_watcher is not None:
-                self._inbox_watcher.stop(timeout=0)
-        else:
-            self._stop.clear()
+        with self.lock:
+            if value:
+                self._stop.set()
+            else:
+                self._stop.clear()
 
     def close(self) -> None:
-        """Stop background watchers cleanly when this controller is torn down."""
-        self._stop.set()
-        if self._inbox_watcher is not None:
-            self._inbox_watcher.stop()
+        self.closed = True
+        if self._watcher is not threading.current_thread():
+            self._watcher.join()
 
-    def _inbox_idle(self) -> bool:
-        return (not self.busy and not self.closed and not self.elsewhere
-                and not self.locked_elsewhere() and session.credentials_problem(self.agent.cfg) is None)
-
-    def _on_inbox(self, messages: list[dict[str, Any]], confirm: Callable[[], None]) -> bool:
-        text = "\n\n".join(inbox.format_message(m) for m in messages)
-        if not text:
+    def check_inbox(self) -> bool:
+        reader = self.agent.file_inbox
+        if reader is None or not inbox.has_pending_file(self.dir):
             return False
-        if self.closed:
-            return False
-        try:
-            self.send(text, on_accepted=confirm)
-        except ControlError:
-            return False
-        return True
+        with self.lock:
+            if self.busy or self.closed or self.elsewhere or self.shell_proc is not None:
+                return False
+            try:
+                return reader.wake(self.agent.cfg, self.send)
+            except ControlError:
+                return False
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
@@ -410,24 +395,7 @@ class Controller:
             return 0
 
     def locked_elsewhere(self) -> bool:
-        """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
-        with a shared lock let go at once, and only when there is reason to (see watch), since the other process
-        could not take the lock in the moment this one holds it."""
-        if fcntl is None or self.busy:
-            return False
-        try:
-            fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
-        except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        finally:
-            os.close(fd)
+        return not self.busy and session.locked_elsewhere(self.dir)
 
     def mine(self) -> None:
         """What this process wrote to the journal is not another's work."""
@@ -437,13 +405,12 @@ class Controller:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
         transcript, so the next message here goes on from it."""
-        while not self.closed:
-            if self._stop.wait(WATCH_EVERY_S):
-                break
+        while not self._stop.wait(WATCH_EVERY_S):
             if self.busy:
                 continue
             size = self._journal_size()
             if size == self.journal_size and not self.elsewhere:
+                self.check_inbox()                  # first take up any turn finished in another window
                 continue
             was = self.elsewhere
             now = self.locked_elsewhere()
@@ -506,6 +473,7 @@ class Controller:
                 pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
                             for p in data.get("images", [])]
             self.emit({"type": "user", "text": text, "queued": True,
+                       **({"source": "inbox"} if data.get("source") == "inbox" else {}),
                        "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
         elif kind == "retry":
             self._said = ""                               # the call streams the whole reply again
@@ -558,17 +526,20 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
-             on_accepted: Callable[[], None] | None = None) -> str:
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
-        text = text.strip()
-        if not text and not images:
-            raise ControlError("The message is empty.")
-        text = text or "(see the image)"
         with self.lock:
+            if self.closed:
+                raise ControlError("This session is closed.")
+            from_file = not self.busy and self.agent.file_inbox is not None and self.agent.file_inbox.pending
+            if not from_file:
+                text = text.strip()
+            if not text and not images:
+                raise ControlError("The message is empty.")
+            text = text or "(see the image)"
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
                 attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
@@ -579,8 +550,6 @@ class Controller:
                     self.deferred.append((text, list(images or [])))
                 else:
                     self.agent.queue_message(text, [p for p in parts if p])
-                if on_accepted is not None:
-                    on_accepted()
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
             if self.locked_elsewhere():
@@ -595,11 +564,15 @@ class Controller:
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
-            if on_accepted is not None:
-                on_accepted()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        if not from_file:
+            self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
-        self.worker.start()
+        try:
+            self.worker.start()
+        except RuntimeError as exc:
+            with self.lock:
+                self.worker, self.busy = None, False
+            raise ControlError(str(exc)) from exc
         return "started"
 
     def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
@@ -680,6 +653,8 @@ class Controller:
                 self.tail.set()
             with self.lock:
                 self.mine()
+                if self.agent.file_inbox is not None:
+                    self.agent.file_inbox.release()
                 self.busy = False
                 self.stopping = False
                 if self.deferred:
@@ -698,8 +673,6 @@ class Controller:
                 if stopped is not None:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
-            if self._inbox_watcher is not None and not self.closed:
-                self._inbox_watcher.poke()
 
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
@@ -714,8 +687,10 @@ class Controller:
         return None
 
     def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        synced = self.agent.sync()           # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
+        reader = self.agent.file_inbox
+        from_file = reader is not None and reader.pending
         snap: dict[str, Any] = {}
         self._turn_tools = 0
 
@@ -724,21 +699,31 @@ class Controller:
             with self.lock:
                 self.save_messages(self.messages()
                                    + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record)
-        self._last_snap = ready
-        self.agent.tools_gate = ready
+
+        def checkpoint() -> None:
+            if from_file:
+                self.emit({"type": "user", "text": asked, "images": 0, "source": "inbox", "n": len(self.asked()) - 1})
+            # Commands wait for the snapshot, the model does not.
+            self._last_snap = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record)
+            self.agent.tools_gate = self._last_snap
+            self.fresh = False
+            self.mcp_refresh = None
+
         parts = []
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
+        if from_file and synced and at:
+            self.fresh = False                     # another window already supplied the initial context
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
-            self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
-        self.mcp_refresh = None
+        if from_file:
+            reader.on_accept = checkpoint            # a refused wake must leave no extra entry in rewind history
+        else:
+            checkpoint()
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -770,7 +755,7 @@ class Controller:
             returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
                                for _, parts in pending for p in parts]
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
-            if ready.is_set() and self._turn_tools > 0:
+            if self._turn_tools > 0 and self._last_snap and self._last_snap.is_set():
                 self.report_changes(snap.get("commit"))
             # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
@@ -778,21 +763,22 @@ class Controller:
                                        "returned_images": returned_images, "kept": bool(kept)}
             return False
         except SessionBusy:
-            ready.wait()
-            # taken by another process just now: the message was not sent, and goes back to the input
+            self._wait_snapshot()
             self.elsewhere = True
-            self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
+            # A file message stays in the inbox for retry. Never put its text into a person's draft.
+            returned = [] if from_file else [asked]
+            self.emit({"type": "turn_end", "status": "error", "not_sent": returned, "give_back": returned,
                        "summary": "The model is working on this session in another Freehand window or terminal; "
                                   "your message was not sent."})
             return False
         except Exception as exc:  # noqa: BLE001
-            ready.wait()
+            self._wait_snapshot()
             self.report_changes(snap.get("commit"))
             self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
             return False
         finally:
             self.agent.tools_gate = None
-        ready.wait()
+        self._wait_snapshot()
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
@@ -1089,6 +1075,7 @@ class Controller:
         for name in ("config.json", "prompt.md", "snapshots.json"):
             if (self.dir / name).exists():
                 shutil.copy2(self.dir / name, d / name)
+        session.attach(d)                            # the copied session can have its own inbox opt-out
         for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
             if (self.dir / name).is_dir():
                 shutil.copytree(self.dir / name, d / name)

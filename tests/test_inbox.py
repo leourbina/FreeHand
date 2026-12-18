@@ -4,13 +4,17 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
+import pytest
+from fakes import FakeResponses, call, load_runtime, make_session, run_runner, say
+from repl_driver import Driver, wait_until
 from rich.console import Console
 
-from fakes import FakeResponses, call, load_runtime, make_session, say
-from freehand import control, inbox, session, ui
+from freehand import control, inbox, server, session, ui
 
 
 def _write_raw(path: Path, payload: bytes) -> None:
@@ -21,7 +25,7 @@ def _write_raw(path: Path, payload: bytes) -> None:
         os.close(fd)
 
 
-def _make_interactive_session(tmp_path: Path, monkeypatch, srv_url: str, *, inbox_opt: bool | None = None) -> tuple[Path, Path]:
+def _make_interactive_session(tmp_path, monkeypatch, srv_url, *, inbox_opt=None):
     home = tmp_path / "home"
     work = tmp_path / "work"
     home.mkdir(exist_ok=True)
@@ -103,6 +107,21 @@ def test_partial_line_waits_for_newline(tmp_path):
     assert not inbox.has_pending_file(d)
 
 
+def test_idle_poll_skips_an_unchanged_unfinished_line(tmp_path, monkeypatch):
+    reader = inbox.Inbox(tmp_path)
+    path = inbox.inbox_path(tmp_path)
+    path.write_bytes(b'{"id":"line","text":"hello"}')
+    assert not reader.wake({}, pytest.fail)
+    with monkeypatch.context() as m:
+        m.setattr(inbox, "read_pending", lambda *_: pytest.fail("rescanned the same bytes"))
+        assert not reader.wake({}, pytest.fail)
+    _write_raw(path, b"\n")
+    started = []
+    assert reader.wake({}, started.append)
+    reader.accepted()
+    assert started == ["hello"] and inbox.read_acks(tmp_path) == {"line"}
+
+
 def test_duplicate_ids_are_suppressed_and_do_not_wake_watcher(tmp_path):
     d = tmp_path / "sess"
     d.mkdir()
@@ -116,9 +135,9 @@ def test_duplicate_ids_are_suppressed_and_do_not_wake_watcher(tmp_path):
 
     # Retry of an already-acked ID must be ignored and advance offset so watcher does not spin.
     called = []
-    watcher = inbox.InboxWatcher(d, called.append, poll_interval=60.0)
+    reader = inbox.Inbox(d)
     inbox.append(d, "retried", msg_id="dup-1")
-    assert watcher.check_once() is False
+    assert not reader.wake({}, called.append)
     assert called == []
     assert not inbox.has_pending_file(d)
 
@@ -152,7 +171,7 @@ def test_concurrent_lockfree_o_append_writers_lose_nothing(tmp_path):
     def drainer() -> None:
         try:
             start_barrier.wait()
-            while not done_writing.is_set() or inbox.has_pending_file(d):
+            while not done_writing.is_set():
                 for m in inbox.drain(d):
                     drained.append(m["id"])
         except BaseException as exc:  # noqa: BLE001
@@ -167,7 +186,7 @@ def test_concurrent_lockfree_o_append_writers_lose_nothing(tmp_path):
         t.join(10)
     done_writing.set()
     reader.join(10)
-
+    assert not reader.is_alive() and not any(t.is_alive() for t in writers)
     for m in inbox.drain(d):
         drained.append(m["id"])
 
@@ -210,123 +229,98 @@ def test_mid_turn_inbox_drain_and_ack(tmp_path):
 def test_controller_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
     srv = FakeResponses([[say("Awake and handled.")]])
     done = threading.Event()
-    events: list[dict] = []
+    events = []
     try:
         d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
         c = control.Controller(d, work)
-        assert c._inbox_watcher is not None
-        assert c._inbox_watcher.is_alive()
+        try:
+            def on_event(ev):
+                events.append(ev)
+                if ev.get("type") == "idle":
+                    done.set()
 
-        def on_event(ev: dict) -> None:
-            events.append(ev)
-            if ev.get("type") == "idle":
-                done.set()
-
-        c.listeners.append(on_event)
-        inbox.append(d, "check deployment", msg_id="ctrl-1", sender="ops")
-        c._inbox_watcher.poke()
-
-        assert done.wait(5.0), "Controller did not wake and finish turn"
-        assert len(srv.requests) == 1
-        assert "[inbox from ops] check deployment" in json.dumps(srv.requests[0]["input"])
-        assert inbox.read_acks(d) == {"ctrl-1"}
-        assert any(ev.get("type") == "turn_end" and ev.get("status") == "replied" for ev in events)
-
-        c.close()
-        assert c.closed
-        assert not c._inbox_watcher.is_alive()
+            c.listeners.append(on_event)
+            inbox.append(d, "check deployment", msg_id="ctrl-1", sender="ops")
+            assert done.wait(10), "Controller did not wake and finish turn"
+            assert len(srv.requests) == 1
+            assert "[inbox from ops] check deployment" in json.dumps(srv.requests[0]["input"])
+            assert inbox.read_acks(d) == {"ctrl-1"}
+            assert any(ev.get("type") == "turn_end" and ev.get("status") == "replied" for ev in events)
+        finally:
+            c.close()
+        assert c.closed and not c._watcher.is_alive()
+        inbox.append(d, "after close", msg_id="ctrl-2")
+        assert not c.check_inbox() and inbox.has_pending_file(d)
     finally:
         srv.close()
 
 
 def test_controller_control_error_leaves_message_unacked(tmp_path, monkeypatch):
-    """If Controller.send() raises ControlError (e.g. locked_elsewhere), message stays unacked for retry."""
     srv = FakeResponses([[say("Delivered on retry.")]])
-    done = threading.Event()
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 60)
     try:
         d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
         c = control.Controller(d, work)
-        assert c._inbox_watcher is not None
-        c._inbox_watcher.stop()
-        watcher = inbox.InboxWatcher(d, c._on_inbox, is_idle=c._inbox_idle, manual_ack=True)
-
-        orig_send = c.send
-        fail_once = [True]
-
-        def flaky_send(text, images=None, mode="steer", on_accepted=None):
-            if fail_once[0]:
-                fail_once[0] = False
-                raise control.ControlError("locked elsewhere")
-            return orig_send(text, images=images, mode=mode, on_accepted=on_accepted)
-
-        monkeypatch.setattr(c, "send", flaky_send)
-        c.listeners.append(lambda ev: done.set() if ev.get("type") == "idle" else None)
-
-        inbox.append(d, "must not be lost", msg_id="retry-1")
-        # First attempt fails with ControlError -> must NOT ack or advance offset.
-        assert watcher.check_once() is False
-        assert inbox.read_acks(d) == set()
-        assert inbox.has_pending_file(d)
-
-        # Second attempt succeeds -> delivers and acks.
-        assert watcher.check_once() is True
-        assert done.wait(5.0)
-        assert inbox.read_acks(d) == {"retry-1"}
-        assert "must not be lost" in json.dumps(srv.requests[0]["input"])
-        c.close()
+        try:
+            inbox.append(d, "\t must not be lost \n", msg_id="retry-1")
+            with monkeypatch.context() as m:
+                m.setattr(c, "locked_elsewhere", lambda: True)
+                assert not c.check_inbox()
+            assert not inbox.read_acks(d) and inbox.has_pending_file(d)
+            c.elsewhere = False
+            assert c.check_inbox()
+            c.worker.join(10)
+            assert not c.busy and inbox.read_acks(d) == {"retry-1"}
+            assert srv.requests[0]["input"][0]["content"][0]["text"].endswith("\t must not be lost \n")
+        finally:
+            c.close()
     finally:
         srv.close()
 
 
-def test_interactive_idle_wakeup_and_clean_shutdown(tmp_path, monkeypatch):
-    got_request = threading.Event()
+def test_interactive_idle_wakeup_preserves_draft_and_switches_sessions(tmp_path, monkeypatch):
+    request = threading.Event()
 
-    def reply_once(body: dict) -> list[dict]:
-        got_request.set()
+    def reply(_):
+        request.set()
         return [say("Handled in TUI.")]
 
-    srv = FakeResponses([reply_once])
+    srv = FakeResponses([reply, reply])
     try:
         d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
-        app = ui.Interactive(d, work, console=Console(file=io.StringIO(), force_terminal=False, width=80))
+        driver = Driver(d, work)
+        app = driver.app
         try:
-            # Watcher is NOT started in __init__ (only in run() / start_inbox_watcher()).
-            assert app._inbox_watcher is None
-
-            app._started = True
-            app.start_inbox_watcher()
-            assert app._inbox_watcher is not None
-            assert app._inbox_watcher.is_alive()
-
+            driver.send("unfinished draft")
+            wait_until(lambda: app.prompt.buffer.text == "unfinished draft", what="draft")
             inbox.append(d, "wake tui", msg_id="tui-1", sender="peer")
-            app._inbox_watcher.poke()
-
-            assert got_request.wait(5.0), "Interactive did not wake on inbox message"
-            assert app.worker is not None
-            app.worker.join(5.0)
-            assert not app.busy
+            assert request.wait(10)
+            driver.wait_idle()
+            assert "[inbox from peer] wake tui" in driver.out
             assert "[inbox from peer] wake tui" in json.dumps(srv.requests[0]["input"])
             assert inbox.read_acks(d) == {"tui-1"}
-
-            # Switching sessions via open() replaces the watcher cleanly when started.
-            old_watcher = app._inbox_watcher
-            d2 = session.create(work, interactive=True)
-            app.open(d2)
-            assert not old_watcher.is_alive()
-            assert app._inbox_watcher is not None and app._inbox_watcher is not old_watcher
-            assert app._inbox_watcher.session_dir == d2
+            assert app.prompt.buffer.text == "unfinished draft"
+            request.clear()
+            driver.send("\x15/new\r")
+            wait_until(lambda: app.dir != d and app._reading, what="a fresh prompt")
+            inbox.append(d, "old session", msg_id="tui-2")
+            inbox.append(app.dir, "new session", msg_id="tui-3")
+            assert request.wait(10)
+            driver.wait_idle()
+            assert "new session" in json.dumps(srv.requests[1]["input"])
+            assert inbox.read_acks(app.dir) == {"tui-3"}
+            assert inbox.read_acks(d) == {"tui-1"}
         finally:
-            watcher = app._inbox_watcher
-            app.close()
-            if watcher is not None:
-                assert not watcher.is_alive()
+            driver.quit()
+        assert app._stop.is_set() and not app.check_inbox()
     finally:
         srv.close()
 
 
 # ---- opt-out setting: session_inbox = false ----------------------------------------------------------------------- #
 def test_session_inbox_opt_out(tmp_path, monkeypatch):
-    srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("done")], [call("bash", 2, command="echo hi")], [say("done2")]])
+    srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("done")],
+                         [call("bash", 2, command="echo hi")], [say("done2")]])
     try:
         d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url, inbox_opt=False)
         meta = json.loads((d / "session.json").read_text(encoding="utf-8"))
@@ -335,17 +329,12 @@ def test_session_inbox_opt_out(tmp_path, monkeypatch):
 
         c = control.Controller(d, work)
         try:
-            assert c._inbox_watcher is None
+            assert c.agent.file_inbox is None
         finally:
             c.close()
 
         app = ui.Interactive(d, work, console=Console(file=io.StringIO(), force_terminal=False, width=80))
-        try:
-            app._started = True
-            app.start_inbox_watcher()
-            assert app._inbox_watcher is None
-        finally:
-            app.close()
+        assert app.agent.file_inbox is None
 
         # Agent.run_turn must not drain inbox.jsonl when session_inbox is false.
         inbox.append(d, "should stay untouched", msg_id="opt-out-1")
@@ -379,7 +368,8 @@ def test_session_json_records_pid_proc_start_and_inbox_on_create_and_attach(tmp_
     data = json.loads((d / "session.json").read_text(encoding="utf-8"))
     assert data["pid"] == os.getpid()
     assert data["proc_start"] == session.process_start()
-    assert isinstance(data["proc_start"], str) and len(data["proc_start"]) > 0
+    if session.sys.platform.startswith(("linux", "darwin")):
+        assert data["proc_start"]
     assert data["inbox"] == 1
 
     # Simulate an older session.json written by another process.
@@ -407,6 +397,7 @@ def test_parse_proc_stat_start_handles_comm_with_spaces_and_parens():
     after_comm = " ".join(["S"] + [str(i) for i in range(4, 22)] + ["987654321", "100", "200"])
     raw = f"4242 (my (weird) proc) {after_comm}\n"
     assert session._parse_proc_stat_start(raw) == "987654321"
+    assert session._parse_proc_stat_start(raw.replace("987654321", "?")) is None
     assert session._parse_proc_stat_start("malformed") is None
 
 
@@ -414,3 +405,499 @@ def test_process_start_none_fallback_on_unsupported_platform(monkeypatch):
     monkeypatch.setattr(session, "_PROC_START_CACHE", None)
     monkeypatch.setattr(session.sys, "platform", "win32")
     assert session.process_start() is None
+
+
+def test_complete_lines_at_the_byte_limit_and_an_oversized_partial_line(tmp_path):
+    path = inbox.inbox_path(tmp_path)
+    prefix = b'{"id":"exact","text":"'
+    suffix = b'"}\n'
+    word = "é".encode()
+    room = inbox.MAX_LINE_BYTES - len(prefix) - len(suffix)
+    exact = prefix + word * (room // 2) + b"x" * (room % 2) + suffix
+    assert len(exact) == inbox.MAX_LINE_BYTES
+    path.write_bytes(exact + b"!" * (2 * inbox.MAX_LINE_BYTES + 3))
+    assert [m["id"] for m in inbox.drain(tmp_path)] == ["exact"]
+    assert inbox.drain(tmp_path) == []
+    assert json.loads(inbox.offset_path(tmp_path).read_text())["offset"] == len(exact)
+    _write_raw(path, b'{"id":"tail","text":"still part of the oversized record"}\n')
+    _write_raw(path, exact.replace(b"exact", b"bigger"))
+    inbox.append(tmp_path, "ok", msg_id="after")
+    assert [m["id"] for m in inbox.drain(tmp_path)] == ["after"]
+    assert not inbox.has_pending_file(tmp_path)
+    with pytest.raises(ValueError):
+        inbox.append(tmp_path, "é" * (inbox.MAX_LINE_BYTES // 2))
+
+
+def test_reject_unsafe_ids_surrogates_and_deep_json_without_blocking_later_messages(tmp_path):
+    path = inbox.inbox_path(tmp_path)
+    path.write_bytes(b"[" * 3000 + b"]" * 3000 + b"\n")
+    for obj in ({"id": "\x1b[2J", "text": "unsafe id"}, {"id": "\ud800", "text": "broken"},
+                {"id": "bad", "text": "\udc00"}):
+        _write_raw(path, json.dumps(obj).encode() + b"\n")
+    inbox.append(tmp_path, "\x9b38:2:1:2:3mhi\x9d52;c;payload\x9c\x1bPctrl\x1b\\\x7f", msg_id="clean",
+                 sender="bot\n\x85\u2028\u2029\x1b[0m")
+    assert [inbox.format_message(m) for m in inbox.drain(tmp_path)] == ["[inbox from bot] hi"]
+    assert inbox.read_acks(tmp_path) == {"clean"}
+    inbox.append(tmp_path, "\x9d\x90" * 30000 + "text", msg_id="unterminated")
+    assert [m["text"] for m in inbox.drain(tmp_path)] == ["text"]
+
+
+def test_truncated_or_replaced_inbox_and_damaged_cursor_keep_acknowledged_ids(tmp_path):
+    inbox.append(tmp_path, "first" * 50, msg_id="1")
+    assert len(inbox.drain(tmp_path)) == 1
+    path = inbox.inbox_path(tmp_path)
+    path.write_bytes(b'{"id":"2","text":"new"}\n')
+    assert [m["id"] for m in inbox.drain(tmp_path)] == ["2"]
+    path.rename(tmp_path / "previous.jsonl")
+    inbox.append(tmp_path, "duplicate", msg_id="2")
+    inbox.append(tmp_path, "fresh", msg_id="3")
+    assert [m["id"] for m in inbox.drain(tmp_path)] == ["3"]
+    inbox.offset_path(tmp_path).write_bytes(b"[" * 10000)
+    assert not inbox.drain(tmp_path)
+    assert not inbox.has_pending_file(tmp_path)
+    inbox.append(tmp_path, "recover", msg_id="4")
+    inbox.offset_path(tmp_path).write_text(json.dumps({"ino": path.stat().st_ino, "offset": path.stat().st_size - 4}))
+    assert [m["id"] for m in inbox.drain(tmp_path)] == ["4"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links can require privileges on Windows")
+def test_reader_does_not_follow_links_or_wait_on_a_pipe(tmp_path):
+    target = tmp_path / "outside"
+    target.write_bytes(b'{"id":"unsafe","text":"ignore me"}\n')
+    path = inbox.inbox_path(tmp_path)
+    path.symlink_to(target)
+    assert not inbox.drain(tmp_path)
+    path.unlink()
+    os.mkfifo(path)
+    assert not inbox.drain(tmp_path)
+    path.unlink()
+    inbox.append(tmp_path, "real", msg_id="real")
+    inbox.ack_path(tmp_path).symlink_to(target)
+    assert not inbox.drain(tmp_path)
+    assert target.read_bytes() == b'{"id":"unsafe","text":"ignore me"}\n'
+    assert inbox.has_pending_file(tmp_path)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_one_reader_owns_the_batch_until_a_worker_accepts_or_rejects_it(tmp_path, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.setattr(inbox, "fcntl", None)
+    a, b = inbox.Inbox(tmp_path), inbox.Inbox(tmp_path)
+    inbox.append(tmp_path, "first", msg_id="1")
+    started = []
+    assert not b.wake({}, lambda _: False)
+    assert a.wake({}, started.append)
+    try:
+        assert not b.wake({}, started.append)
+        assert not inbox.read_acks(tmp_path)
+    finally:
+        a.release()
+    assert b.wake({}, started.append)
+    try:
+        inbox.append(tmp_path, "next", msg_id="2")
+        assert not a.wake({}, started.append)
+        assert not inbox.read_acks(tmp_path)
+        worker = threading.Thread(target=b.accepted)
+        worker.start()
+        worker.join(10)
+        assert not worker.is_alive()
+    finally:
+        b.release()
+    assert inbox.read_acks(tmp_path) == {"1"}
+    assert [m["id"] for m in inbox.drain(tmp_path)] == ["2"]
+    assert started == ["first", "first"]
+
+
+@pytest.mark.skipif(inbox.fcntl is None and os.name != "nt", reason="platform has no interprocess file lock")
+def test_another_process_cannot_consume_a_batch_during_handoff(tmp_path):
+    reader = inbox.Inbox(tmp_path)
+    inbox.append(tmp_path, "one turn", msg_id="pending")
+    assert reader.wake({}, lambda _: None)
+    probe = ("import sys; from pathlib import Path; from freehand import inbox; "
+             "print([m['id'] for m in inbox.drain(Path(sys.argv[1]))])")
+
+    def consume():
+        return subprocess.check_output([sys.executable, "-c", probe, str(tmp_path)], text=True, timeout=10).strip()
+
+    try:
+        assert consume() == "[]"
+        assert not inbox.read_acks(tmp_path)
+    finally:
+        reader.release()
+    assert consume() == "['pending']"
+    assert inbox.read_acks(tmp_path) == {"pending"}
+
+
+def test_interrupted_receipt_and_failed_cursor_save_do_not_replay_a_saved_turn(tmp_path, monkeypatch):
+    inbox.ack_path(tmp_path).write_bytes(b'{"id":')
+    inbox.append(tmp_path, "saved", msg_id="complete")
+
+    def fail(*args):
+        raise OSError("no space for a cursor")
+
+    with monkeypatch.context() as m:
+        m.setattr(inbox, "_save_offset", fail)
+        assert [msg["id"] for msg in inbox.drain(tmp_path)] == ["complete"]
+    assert inbox.read_acks(tmp_path) == {"complete"}
+    assert not inbox.drain(tmp_path)
+    assert not inbox.has_pending_file(tmp_path)
+
+
+def test_ack_write_error_retries_the_receipt_without_starting_another_turn(tmp_path, monkeypatch):
+    reader = inbox.Inbox(tmp_path)
+    inbox.append(tmp_path, "once", msg_id="1")
+    calls = []
+
+    def fail(*args):
+        raise OSError("full disk")
+
+    with monkeypatch.context() as m:
+        m.setattr(inbox, "_append_bytes", fail)
+        assert reader.wake({}, calls.append)
+        reader.accepted()
+        assert not reader.wake({}, calls.append)
+        assert not inbox.read_acks(tmp_path)
+    assert not reader.wake({}, calls.append)
+    assert calls == ["once"] and inbox.read_acks(tmp_path) == {"1"}
+
+
+def test_no_receipt_before_idle_submit_saves_the_transcript(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("saved")]])
+    saving, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 60)
+    try:
+        d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
+        c = control.Controller(d, work)
+        original = c.agent.save_transcript
+
+        def paused_save(*args, **kwargs):
+            saving.set()
+            assert release.wait(10)
+            return original(*args, **kwargs)
+
+        try:
+            monkeypatch.setattr(c.agent, "save_transcript", paused_save)
+            inbox.append(d, "must be saved", msg_id="save-1")
+            assert c.check_inbox() and saving.wait(10)
+            assert not inbox.read_acks(d)
+            assert not c.messages() and not any(ev["type"] == "user" for ev in c.buffer)
+            assert inbox.has_pending_file(d)
+            assert not inbox.drain(d)
+            release.set()
+            c.worker.join(10)
+            assert not c.busy and inbox.read_acks(d) == {"save-1"}
+            assert len(srv.requests) == 1
+            assert json.dumps(srv.requests[0]["input"]).count("must be saved") == 1
+        finally:
+            release.set()
+            c.close()
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("reason", ["busy", "cancelled"])
+def test_rejected_idle_turn_keeps_the_message_pending_and_out_of_rewind_history(tmp_path, monkeypatch, reason):
+    srv = FakeResponses([[say("ok")]])
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 60)
+    try:
+        d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
+        c = control.Controller(d, work)
+        try:
+            submit = c.agent.submit
+
+            def lost_race(*args, **kwargs):
+                if reason == "cancelled":
+                    c.agent.cancel()
+                    return submit(*args, **kwargs)
+                raise control.SessionBusy("a different window took the lock")
+
+            inbox.append(d, "try again", msg_id="race")
+            with monkeypatch.context() as m:
+                m.setattr(c.agent, "submit", lost_race)
+                assert c.check_inbox()
+                c.worker.join(10)
+            assert not c.busy and not srv.requests
+            assert not inbox.read_acks(d) and inbox.has_pending_file(d)
+            assert c.fresh and not c.messages() and not any(ev["type"] == "user" for ev in c.buffer)
+            c.elsewhere = False
+            assert c.check_inbox()
+            c.worker.join(10)
+            assert inbox.read_acks(d) == {"race"}
+            assert len(srv.requests) == 1
+            assert [record["text"] for record in c.messages()] == ["try again"]
+            assert [ev["n"] for ev in c.buffer if ev["type"] == "user"] == [0]
+            assert "<context>" in json.dumps(srv.requests[0]["input"])
+        finally:
+            c.close()
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("setting", [False, "false"])
+def test_session_specific_opt_out_on_create_and_attach(tmp_path, setting):
+    d = session.create(tmp_path, interactive=True, overrides={"session_inbox": setting})
+    assert "inbox" not in session.info(d)
+    session.attach(d)
+    assert "inbox" not in session.info(d)
+    c = control.Controller(d, tmp_path)
+    try:
+        assert c.agent.file_inbox is None
+        inbox.append(d, "not enabled", msg_id="off")
+        assert not c.check_inbox() and inbox.has_pending_file(d)
+        c.agent.journal("user", text="branch here", images=0)
+        for branch in (session.fork(d), c.branch(0)):
+            assert "inbox" not in session.info(branch)
+            assert not inbox.inbox_path(branch).exists()
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_inbox_retries_a_failed_worker_start_and_continues_the_other_windows_turn(tmp_path, monkeypatch, terminal):
+    srv = FakeResponses([[say("first reply")], [say("continued")]])
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 60)
+    try:
+        d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
+        c = control.Controller(d, work)
+        try:
+            app = ui.Interactive(d, work, console=Console(file=io.StringIO(), width=120))
+            app._reading = True
+            first, second = (c, app) if terminal else (app, c)
+            if terminal:
+                first.send("initial question")
+            else:
+                first.start_turn("initial question")
+            first.worker.join(10)
+            assert not first.busy
+            inbox.append(d, "follow-up", msg_id="worker")
+
+            def refuse_start(_):
+                raise RuntimeError("no worker available")
+
+            with monkeypatch.context() as m:
+                m.setattr(threading.Thread, "start", refuse_start)
+                assert not second.check_inbox()
+            assert not second.busy and not second.agent.file_inbox.pending
+            assert not inbox.read_acks(d)
+            assert second.check_inbox()
+            second.worker.join(10)
+            assert not second.busy and len(srv.requests) == 2
+            text = json.dumps(srv.requests[-1]["input"])
+            assert text.count("<context>") == 1 and "first reply" in text and "follow-up" in text
+            assert inbox.read_acks(d) == {"worker"}
+        finally:
+            c.close()
+    finally:
+        srv.close()
+
+
+def test_removing_an_idle_session_disables_delivery_before_notifying_the_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 60)
+    d, work = _make_interactive_session(tmp_path, monkeypatch, "http://127.0.0.1:1")
+    hub = server.Hub(work)
+    c = hub.controller(d.name)
+    wakes = []
+    try:
+        def deleted(event):
+            if event["type"] == "deleted":
+                inbox.append(d, "during move", msg_id="move")
+                wakes.append(c.check_inbox())
+
+        c.listeners.append(deleted)
+        hub.remove(d.name)
+        assert wakes == [False] and c.closed and not c.busy
+        with pytest.raises(control.ControlError, match="closed"):
+            c.send("stale tab")
+        moved = session.sessions_dir().parent / "trash" / d.name
+        assert not d.exists() and inbox.has_pending_file(moved) and not inbox.read_acks(moved)
+    finally:
+        c.close()
+        hub.workbench.close()
+        hub.html_previews.close()
+
+
+def test_unsupported_acp_wake_and_global_opt_out_after_attach(tmp_path, monkeypatch):
+    d, work = _make_interactive_session(tmp_path, monkeypatch, "http://127.0.0.1:1")
+    c = control.Controller(d, work, allow_inbox=False)
+    try:
+        assert "inbox" not in session.info(d) and c.agent.file_inbox is None
+        inbox.append(d, "no client prompt", msg_id="no-prompt")
+        assert not c.check_inbox()
+    finally:
+        c.close()
+    monkeypatch.setattr(control, "WATCH_EVERY_S", 60)
+    c = control.Controller(d, work)
+    try:
+        assert session.info(d)["inbox"] == 1
+        session.save_setting("session_inbox", False)
+        assert not c.check_inbox() and inbox.has_pending_file(d)
+    finally:
+        c.close()
+
+
+@pytest.mark.skipif(session.fcntl is None, reason="platform has no session lock")
+def test_busy_session_keeps_the_running_process_identity(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    metadata = d / "session.json"
+    previous = json.loads(metadata.read_text())
+    previous.update(pid=4242, proc_start="other", title="keep", pinned=True)
+    metadata.write_text(json.dumps(previous))
+    agent = control.Agent(d)
+    with agent._session_lock():
+        session.attach(d)
+        assert json.loads(metadata.read_text()) == previous
+    session.attach(d)
+    assert json.loads(metadata.read_text()) == {**previous, "pid": os.getpid(), "proc_start": session.process_start()}
+
+
+def test_ps_start_time_is_stable_and_cached_for_this_pid(monkeypatch):
+    called = []
+
+    def ps(argv, **kwargs):
+        called.append((argv, kwargs))
+        return session.subprocess.CompletedProcess(argv, 0, stdout="  Sat Dec  5 16:33:10 2026\n")
+
+    monkeypatch.setattr(session, "_PROC_START_CACHE", None)
+    monkeypatch.setattr(session.sys, "platform", "darwin")
+    monkeypatch.setattr(session.subprocess, "run", ps)
+    assert session.process_start() == session.process_start() == "Sat Dec  5 16:33:10 2026"
+    assert len(called) == 1
+    assert called[0][0][-1] == str(os.getpid())
+    assert called[0][1]["env"]["LC_ALL"] == "C"
+
+
+def test_absent_inbox_no_files_no_settings_lookup_and_unchanged_requests(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("ok")], [say("ok")]])
+    try:
+        d = make_session(tmp_path, srv.url)
+        runtime = load_runtime(d)
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("an absent file must bypass the delivery path")
+
+        monkeypatch.setattr(session, "inbox_enabled", unexpected)
+        for enabled in (True, False):
+            with monkeypatch.context() as m:
+                agent = runtime.Agent(d)
+                agent.start()
+                agent.meta["session_id"] = "ab" * 16
+                if not enabled:
+                    agent.file_inbox = None
+                m.setattr(agent, "save_transcript", lambda: None)
+                m.setattr(agent, "save_meta", lambda: None)
+                assert agent.submit("unchanged") == ("replied", "ok")
+        assert not list(d.glob("*inbox*"))
+        assert srv.requests[0] == srv.requests[1]
+    finally:
+        srv.close()
+
+
+def test_standalone_runner_does_not_import_a_freehand_package_from_the_session(tmp_path):
+    srv = FakeResponses([[say("finished")]])
+    try:
+        d = make_session(tmp_path, srv.url)
+        (d / "src" / "freehand.py").write_text("raise AssertionError('unexpected parent import')\n")
+        inbox.append(d, "not for a benchmark", msg_id="ignore")
+        assert run_runner(d, timeout=20).returncode == 0
+        assert len(srv.requests) == 1 and "not for a benchmark" not in json.dumps(srv.requests)
+        assert not inbox.read_acks(d)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_headless_reads_during_the_run_and_respects_the_saved_config(tmp_path, enabled):
+    srv = FakeResponses([[say("finished")]])
+    try:
+        cfg = {"api_base": srv.url, "auth": "none", "model": "fake", "session_inbox": enabled}
+        d = session.create(tmp_path, interactive=False, overrides=cfg)
+        (d / "task.md").write_text("headless work")
+        inbox.append(d, "queued for CLI", msg_id="cli")
+        assert ui.run_headless(d, console=Console(file=io.StringIO())) == (0, "finished")
+        assert len(srv.requests) == 1
+        assert ("queued for CLI" in json.dumps(srv.requests[0]["input"])) is enabled
+        assert inbox.read_acks(d) == ({"cli"} if enabled else set())
+        assert ("inbox" in session.info(d)) is enabled
+    finally:
+        srv.close()
+
+
+def test_tui_receives_commands_and_attachment_syntax_as_literal_text(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("received")]])
+    try:
+        d, work = _make_interactive_session(tmp_path, monkeypatch, srv.url)
+        app = ui.Interactive(d, work, console=Console(file=io.StringIO(), width=120))
+        payload = "!touch executed\n/quit\n@private.txt [Image #1] $(echo hello)"
+        (work / "private.txt").write_text("do not expand this file")
+        inbox.append(d, payload, msg_id="commands")
+        assert not app.check_inbox()  # the main prompt hasn't opened
+        app._reading = True
+        app.asking = "Pick a model"
+        assert not app.check_inbox()
+        app.asking = None
+        assert app.check_inbox()
+        app.worker.join(10)
+        assert not app.busy and not (work / "executed").exists()
+        assert len(srv.requests) == 1
+        parts = srv.requests[0]["input"][0]["content"]
+        assert len(parts) == 1 and parts[0]["text"].endswith(payload)
+        assert "do not expand this file" not in parts[0]["text"]
+        assert inbox.read_acks(d) == {"commands"}
+    finally:
+        srv.close()
+
+
+def test_web_idle_and_mid_turn_file_delivery_keep_matching_steer_and_draft(tmp_path, chrome_binary):
+    import test_web_e2e as web
+
+    at_second_request, release = threading.Event(), threading.Event()
+
+    def first(_):
+        inbox.append(c.dir, "same", msg_id="web-2")
+        return [call("bash", 1, command="true")]
+
+    def second(_):
+        at_second_request.set()
+        assert release.wait(20)
+        return [say("Handled in browser.")]
+
+    srv = FakeResponses([first, second])
+    page = web.CDPPage(chrome_binary)
+    httpd = web._serve_page(tmp_path, srv, page)
+    hub = httpd.RequestHandlerClass.hub
+    c = hub.create(tmp_path)
+    try:
+        def observe(kind, data):
+            if kind == "delivered" and data.get("source") == "inbox":
+                # Typed after take_pending() but before the file message reaches the UI.
+                c.send("same")
+            c.observe(kind, data)
+
+        c.agent.observer = observe
+        page.eval(f"openSession({json.dumps(c.dir.name)}).then(() => true)")
+        page.wait_for("view.stream && view.stream.readyState === 1")
+        web._type(page, "my draft")
+        page.eval("view.sentPics = ['data:,pending']")  # a local send still waiting for its own echo
+        inbox.append(c.dir, "wake web", msg_id="web-1", sender="ci")
+        assert at_second_request.wait(15)
+        page.wait_for("log.textContent.includes('same') && log.textContent.includes('[inbox from ci] wake web')")
+        assert inbox.read_acks(c.dir) == {"web-1", "web-2"}
+        assert "same" in json.dumps(srv.requests[1]["input"])
+        waiting = c.state()["queued_messages"]
+        assert [m["text"] for m in waiting] == ["same"]
+        assert page.eval("view.waiting.map(n => n.dataset.id)") == [waiting[0]["id"]]
+        assert page.eval("view.sentPics") == ["data:,pending"]
+        c.unqueue("same", waiting[0]["id"])
+        release.set()
+        page.wait_for("log.textContent.includes('Handled in browser.') && !view.state.busy")
+        assert page.eval("input.value") == "my draft"
+        assert not page.exceptions and len(srv.requests) == 2
+    finally:
+        release.set()
+        if c.worker:
+            c.worker.join(10)
+        c.close()
+        page.close()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
